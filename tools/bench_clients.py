@@ -2,6 +2,7 @@
 """Loopback-only Minecraft 26.4.1 load clients for offline NeoForge benchmarks."""
 import argparse
 import asyncio
+from collections import Counter
 from dataclasses import asdict, dataclass
 import hashlib
 from io import BytesIO
@@ -19,6 +20,16 @@ from build_neoforge_data import varint
 HOST = "127.0.0.1"
 PROTOCOL = 779
 MAX_PACKET = 8 * 1024 * 1024
+VIEW_DISTANCE = 6
+
+# ChunkTrackingView.isWithinDistance includes two neighboring chunks on
+# each axis. A late packet from a previous location can lie outside this set.
+VIEW_OFFSETS = {
+    (x, z)
+    for x in range(-VIEW_DISTANCE - 1, VIEW_DISTANCE + 2)
+    for z in range(-VIEW_DISTANCE - 1, VIEW_DISTANCE + 2)
+    if max(0, abs(x) - 2) ** 2 + max(0, abs(z) - 2) ** 2 < VIEW_DISTANCE ** 2
+}
 
 
 def string(value: str) -> bytes:
@@ -100,6 +111,8 @@ class Activity:
     players: int
     ready: int = 0
     chunks: int = 0
+    forgotten: int = 0
+    resends: int = 0
     batches: int = 0
     teleports: int = 0
     keepalives: int = 0
@@ -112,6 +125,7 @@ class Client:
     def __init__(self, index: int, stats: Activity):
         self.name = f"Bench{index:03d}"
         self.stats = stats
+        self.chunks: set[tuple[int, int]] = set()
         self.threshold = -1
         self.ready = False
         self.position = (0.0, 0.0, 0.0)
@@ -243,7 +257,15 @@ class Client:
                 pending.append(self.teleport(body))
             elif packet == 13:  # chunk_batch_start
                 batch = 0
+            elif packet == 39:  # forget_level_chunk uses a packed ChunkPos
+                z, x = struct.unpack(">ii", body.read(8))
+                self.chunks.discard((x, z))
+                self.stats.forgotten += 1
             elif packet == 47:  # level_chunk_with_light
+                pos = struct.unpack(">ii", body.read(8))
+                if pos in self.chunks:
+                    self.stats.resends += 1
+                self.chunks.add(pos)
                 if batch is not None:
                     batch += 1
                 self.stats.chunks += 1
@@ -315,6 +337,21 @@ async def benchmark(args: argparse.Namespace, stats: Activity) -> None:
     replies = configuration_replies(args.data)
     initial = (args.data / "initial_register.bin").read_bytes()
     clients = [Client(args.offset + index + 1, stats) for index in range(stats.players)]
+
+    def report_activity():
+        # Compare actual coordinates relative to each player's chunk. Equal
+        # counts alone can hide a hole in the view or a stale spawn chunk.
+        views = {}
+        for client in clients:
+            cx, cz = int(client.position[0] // 16), int(client.position[2] // 16)
+            layout = {(x - cx, z - cz) for x, z in client.chunks}
+            tracked = sorted(layout & VIEW_OFFSETS)
+            digest = hashlib.sha256(json.dumps(tracked).encode()).hexdigest()[:16]
+            shapes = views.setdefault(f"{cx},{cz}", Counter())
+            shapes[f"{len(tracked)}:{digest}:{len(layout) - len(tracked)}"] += 1
+        print("ACTIVITY", json.dumps(dict(counters=asdict(stats), views=views)), flush=True)
+
+    loop.add_signal_handler(signal.SIGUSR1, report_activity)
     async with asyncio.TaskGroup() as group:
         tasks = [group.create_task(client.run(args.port, replies, initial)) for client in clients]
         deadline = loop.time() + args.timeout

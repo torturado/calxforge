@@ -98,6 +98,10 @@ The [runner](tools/benchmark.py) checks mod hashes, starts fresh offline loopbac
 
 Each flat world uses seed 12345, view and simulation distances of six, four forced chunks, 1,024 hoppers and 64 falling armor stands. Player groups spawn 256 blocks apart. The runner checks the stands land and redstone power changes from 15 to 0. Each process warms up for one sprint. JSON includes each measured sprint, a six-second real-time interval and the last 100 ticks' percentiles. Faster sprints receive fewer wall-clock input packets.
 
+The JSON separates client activity through readiness (`login_activity`) from setup and warm-up (`setup_activity`). The `clients` field covers the entire session. Each timed phase includes client packet deltas sampled immediately outside the resource measurements. Movements, swings and item uses count packets sent. Chunks and forgets count packets received. A resend is a chunk received while its coordinates are still held.
+
+After warm-up, `initial_views` groups clients by the chunk containing their last teleport destination. Within each group, `count:digest:outside` identifies the view and the value counts clients with that view. The runner uses Minecraft's tracking rule for view distance six, including two neighboring chunks on each axis. A complete view contains 213 chunks. The digest is the first 16 hexadecimal digits of SHA-256 over the sorted relative coordinate pairs inside the view encoded by Python's `json.dumps`. The final field counts coordinates outside that view still present in the packet history after processing forget packets. An endpoint that differs from this baseline appears in the phase as `views_start` or `views_end`.
+
 The extended run adds a hopper and an enrichment chamber. The runner checks for an empty feeder, 18 iron dust and 91,000 remaining energy after each batch. During real-time play it checks for 116–124 game ticks in six seconds and an energy decrease of five units per tick within two ticks' tolerance. It finishes the live batch outside the timed interval. A native run requires the worker to report zero server ticks and zero loaded chunks at shutdown.
 
 CPU seconds sum user and system time across the server process tree, including the native launcher, Calcite supervisor and JVM. Memory samples average each interval's endpoints. PSS apportions shared pages, RSS counts shared pages in each process and swap is reported separately. Clients run separately. Both JVMs use `-Xms64M -Xmx2G -XX:+UseSerialGC`.
@@ -229,6 +233,15 @@ The following medians use the server at `bfc3e67` with the corrected runner, fou
 All 16 sprints produced 120 dust and loaded 16 requested chunks. Each of the 16 live windows advanced 121 ticks. Every chamber gained 72 or 73 progress units. Calcite used less PSS with both collectors and more CPU during live play. Its sprint MSPT rose with both collectors. With Serial GC the combined runtime of the two native saver thread groups fell from 1.98 to 1.38 seconds between the live windows, while NeoForge CPU rose from 4.11 to 5.10 seconds. Changes in recipe progress and concurrent activity also affect this comparison.
 
 After compilation and gameplay checks finished, we repeated the same Serial GC command on the build with item spawning. Median sprint CPU fell from 22.440 to 19.885 seconds and PSS from 2,204.2 to 1,471.7 MiB. Sprint MSPT rose from 4.110 to 4.260. The first live window took 4.050 CPU seconds on NeoForge and 7.475 on Calcite. The flush took 1.230 and 0.610 CPU seconds respectively. The second window took 4.905 and 6.285. All eight sprints produced 120 dust and loaded 16 requested chunks.
+
+The Serial GC run with per-interval client counters used two fresh pairs. After warm-up every client held the expected 213 coordinates in its group at each measured endpoint. Stock sent 13,033 and 12,610 chunk packets through warm-up. Calcite sent 9,668 and 10,583. During the measured phases both delivered zero additional player chunks and zero forget packets. The 16 requested generation targets were outside player view. Each sprint produced 120 dust and clients sent 128 item uses. Each live window advanced 121 ticks with 96 item uses, except for one stock window with 112 uses. Input counts follow wall time.
+
+| Server | Sprint CPU (s) | PSS (MiB) | MSPT | Elapsed (s) | Live CPU (s) | Flush CPU (s) | Next live CPU (s) | Live P95 (ms) | Next P95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NeoForge | 19.700 | 2,081.5 | 3.905 | 7.749 | 3.800 | 1.240 | 5.140 | 28.80 | 29.80 |
+| Calcite | 19.920 | 1,505.5 | 4.215 | 7.842 | 7.530 | 0.595 | 6.175 | 25.80 | 21.95 |
+
+Median PSS fell 27.7% across the four sprints per server, while CPU rose 1.1% and MSPT rose 7.9%. Startup traffic and earlier chunk residency can affect memory during later phases. The eight-group trials consistently used more native CPU during live play.
 
 ### Flat-world control with separate client cores
 

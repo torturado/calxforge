@@ -20,6 +20,7 @@ import time
 
 import psutil
 
+from bench_clients import VIEW_DISTANCE
 from run import ARGS, native_jvm
 
 CLIENT = Path(__file__).with_name("bench_clients.py")
@@ -147,7 +148,7 @@ def prepare(args, root, native, port):
         f"server-port={port}\nserver-ip=127.0.0.1\nwhite-list=false\nonline-mode=false\n"
         f"enforce-secure-profile=false\nmax-players={args.players}\nlevel-seed=12345\n"
         f"{terrain}gamemode=creative\ndifficulty=peaceful\n"
-        "view-distance=6\nsimulation-distance=6\nuse-native-transport=false\n"
+        f"view-distance={VIEW_DISTANCE}\nsimulation-distance=6\nuse-native-transport=false\n"
         "spawn-protection=0\npause-when-empty-seconds=-1\n")
     return command
 
@@ -158,7 +159,25 @@ class Console:
         self.tail = deque(maxlen=12)
         self.worker_stopped = False
         self.clients = []
+        self.client_groups = []
+        self.initial_views = {}
         self.platforms_ready = False
+
+    async def activity(self):
+        for group in self.client_groups:
+            group.send_signal(signal.SIGUSR1)
+        counters = Counter()
+        views = {}
+        async with asyncio.timeout(10):
+            for group in self.client_groups:
+                line = await group.stdout.readline()
+                if not line.startswith(b"ACTIVITY "):
+                    raise RuntimeError(f"Missing client activity: {line[:256]!r}")
+                report = json.loads(line.removeprefix(b"ACTIVITY "))
+                counters.update(report["counters"])
+                for center, shapes in report["views"].items():
+                    views.setdefault(center, Counter()).update(shapes)
+        return dict(counters=counters, views=views)
 
     def send(self, command):
         self.process.stdin.write((command + "\n").encode())
@@ -446,6 +465,22 @@ def resources(server, clients):
             sample[key] = after[key] - value
 
 
+@asynccontextmanager
+async def measured_interval(console, server):
+    # Read client counters outside the CPU measurement. Client activity follows
+    # wall time, so record the actual packet deltas for each measured phase.
+    before = await console.activity()
+    with resources(server, console.clients) as sample:
+        yield sample
+    after = await console.activity()
+    for key in ("chunks", "forgotten", "resends", "movements", "swings", "uses"):
+        sample[f"client_{key}"] = after["counters"][key] - before["counters"][key]
+    if before["views"] != console.initial_views:
+        sample["views_start"] = before["views"]
+    if after["views"] != console.initial_views:
+        sample["views_end"] = after["views"]
+
+
 async def read_progress(console, args, native, *, sample_meters=False):
     # Console commands can straddle game ticks. Bracket every live factory
     # reading so all meters and the machine counters refer to one game time.
@@ -518,8 +553,8 @@ async def factory_sprint(console, args, native, index):
         raise RuntimeError(f"Generation targets already loaded: {area}")
     start, _, before, _ = await read_progress(console, args, native)
     # Index zero warms up the world and worker before sampling the process tree.
-    interval = resources(psutil.Process(console.process.pid), console.clients) if index else nullcontext({})
-    with interval as sample:
+    interval = measured_interval(console, psutil.Process(console.process.pid)) if index else nullcontext({})
+    async with interval as sample:
         # A frozen 26.4 server resumes for one ordinary tick before the timed ticks.
         console.send(f"tick sprint {args.ticks - 1}")
         console.send(f"forceload add {area}")
@@ -546,7 +581,7 @@ async def factory_sprint(console, args, native, index):
 
 
 async def live_window(console, args, native, server):
-    with resources(server, console.clients) as realtime:
+    async with measured_interval(console, server) as realtime:
         start, before, counters, _ = await read_progress(console, args, native, sample_meters=True)
         await asyncio.sleep(6)
         end, after, final_counters, live = await read_progress(console, args, native, sample_meters=True)
@@ -585,7 +620,7 @@ async def measure(console, args, native):
             samples.append(await factory_sprint(console, args, native, index))
             continue
         await arm_machine(console, args)
-        with resources(server, console.clients) as sample:
+        async with measured_interval(console, server) as sample:
             console.send(f"tick sprint {args.ticks}")
             report = await console.expect(SPRINT, 240)
         await check_machine(console, args)
@@ -608,7 +643,7 @@ async def measure(console, args, native):
         # the two live windows show how much background work persists.
         console.send("tick freeze")
         await console.expect("The game is frozen")
-        with resources(server, console.clients) as flush:
+        async with measured_interval(console, server) as flush:
             console.send("save-all flush")
             await console.expect("Saved the game", 180)
         console.send("tick unfreeze")
@@ -675,8 +710,15 @@ async def trial(args, native):
                         if client.cpu_affinity() != (args.client_cpus or sorted(os.sched_getaffinity(0))):
                             raise RuntimeError("Client CPU affinity differs from the requested set")
                         console.clients.append(client)
+                    console.client_groups = groups
+                    login = await console.activity()
                     await setup(console, args, native)
+                    warm = await console.activity()
+                    console.initial_views = warm["views"]
                     result = await measure(console, args, native)
+                    result["login_activity"] = login["counters"]
+                    result["setup_activity"] = warm["counters"] - login["counters"]
+                    result["initial_views"] = warm["views"]
                     for group in groups:
                         if group.returncode is not None:
                             raise RuntimeError(f"Clients disconnected: {await group.stdout.read()!r}")
@@ -699,7 +741,7 @@ async def trial(args, native):
 
 def sample_medians(rows):
     return {key: statistics.median(row[key] for row in rows)
-            for key in rows[0] if all(key in row for row in rows)}
+            for key, value in rows[0].items() if isinstance(value, (float, int)) and all(key in row for row in rows)}
 
 
 async def main():
