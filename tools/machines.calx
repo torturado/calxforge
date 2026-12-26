@@ -45,6 +45,10 @@ pub struct MachineStats {
     pub world_ns: u64 = 0
     pub machines_ns: u64 = 0
     pub levels_ns: u64 = 0
+    pub copy_ns: u64 = 0
+    pub match_ns: u64 = 0
+    pub neighbors_ns: u64 = 0
+    pub neighbor_codec_ns: u64 = 0
     pub saves_ns: u64 = 0
     pub snapshots: u64 = 0
     pub ticks: u64 = 0
@@ -65,6 +69,10 @@ impl MachineStats {
         self.world_ns += other.world_ns
         self.machines_ns += other.machines_ns
         self.levels_ns += other.levels_ns
+        self.copy_ns += other.copy_ns
+        self.match_ns += other.match_ns
+        self.neighbors_ns += other.neighbors_ns
+        self.neighbor_codec_ns += other.neighbor_codec_ns
         self.saves_ns += other.saves_ns
         self.snapshots += other.snapshots
         self.ticks += other.ticks
@@ -106,6 +114,7 @@ pub fn profile(socket: String, stats: MachineStats) -> String? {
     if bytes.len() != 64 { return none }
     var r = Reader.new(bytes)
     var line = "CalxForge profile tick_ns={stats.tick_ns} world_ns={stats.world_ns} machines_ns={stats.machines_ns} levels_ns={stats.levels_ns} saves_ns={stats.saves_ns} snapshots={stats.snapshots}"
+    line.push_str(" copy_ns={stats.copy_ns} match_ns={stats.match_ns} neighbors_ns={stats.neighbors_ns} neighbor_codec_ns={stats.neighbor_codec_ns}")
     for key in ["feature_batches", "feature_ns", "cubes", "cube_ns", "biomes", "biome_ns", "heights", "height_ns"] {
         let ok(value) = r.i64() else return none
         line.push_str(" {key}={value}")
@@ -245,6 +254,7 @@ pub fn machine_batch(socket: String, dimension: String, time: i64, f: Facts, ite
         w.bool(frame.output != none)
         w.i32(frame.height)
     }
+    let writing_neighbors = unsafe { Instant.now() }
     w.varint(i32.wrap(neighbors.len()))
     for (pos, state) in neighbors {
         write_pos(mut w, pos)
@@ -252,6 +262,7 @@ pub fn machine_batch(socket: String, dimension: String, time: i64, f: Facts, ite
         w.nbt(f.codec.encode_full(state))
         nbt += w.len() - at
     }
+    stats.neighbor_codec_ns += unsafe { Instant.now() }.nanos_since(writing_neighbors)
     if w.problem() != none or w.len() > 2097152 { fail DecodeError { message: "Invalid machine batch" } }
     stats.calls += 1
     stats.sent += u64(w.len() + 4)

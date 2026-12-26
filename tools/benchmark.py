@@ -33,6 +33,7 @@ COUNTERS = ("machine_ticks", "machine_callbacks", "machine_calls", "machine_sent
             "machine_received_bytes", "machine_elapsed_ns", "machine_java_ns",
             "machine_codecs_ns", "machine_native_ns", "machine_nbt_bytes")
 PROFILE_COUNTERS = ("tick_ns", "world_ns", "machines_ns", "levels_ns", "saves_ns", "snapshots",
+                    "copy_ns", "match_ns", "neighbors_ns", "neighbor_codec_ns",
                     "feature_batches", "feature_ns", "cubes", "cube_ns", "biomes", "biome_ns",
                     "heights", "height_ns")
 PROFILE = "CalxForge profile " + " ".join(name + r"=(\d+)" for name in PROFILE_COUNTERS) + r"\b"
@@ -87,6 +88,26 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def client_cpus(value):
+    if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", value):
+        raise argparse.ArgumentTypeError("Use comma-separated logical CPU numbers")
+    clients = sorted(set(map(int, value.split(","))))
+    server = os.sched_getaffinity(0)
+    topology = Path("/sys/devices/system/cpu")
+
+    def core(cpu):
+        directory = topology / f"cpu{cpu}" / "topology"
+        return (directory / "physical_package_id").read_text(), (directory / "core_id").read_text()
+
+    try:
+        shared = set(map(core, server)).intersection(map(core, clients))
+    except OSError as error:
+        raise argparse.ArgumentTypeError(f"Cannot determine CPU topology: {error}") from error
+    if shared:
+        raise argparse.ArgumentTypeError("Use physical cores separate from the server's taskset")
+    return clients
+
+
 def stage(source, dest, entries):
     for entry in entries:
         path = source / entry
@@ -136,6 +157,7 @@ class Console:
         self.process = process
         self.tail = deque(maxlen=12)
         self.worker_stopped = False
+        self.clients = []
 
     def send(self, command):
         self.process.stdin.write((command + "\n").encode())
@@ -314,36 +336,86 @@ async def setup(console, args, native):
     await console.expect("circuit_off")
 
 
-def snapshot(server):
-    processes = [server, *server.children(recursive=True)]
+def process_role(process):
+    executable = Path(process.exe()).name
+    if executable == "java":
+        return "jvm"
+    if executable == "calcite":
+        return "calcite" if process.name() == "Server thread" else "supervisor"
+    return "other"
+
+
+def server_threads(processes):
+    # Calcite runs its tick loop on the game process leader. Its supervisor
+    # uses the same executable, and worker threads can inherit the leader's name.
+    threads = {}
+    for process in processes:
+        task = Path("/proc", str(process.pid), "task")
+        kind = process_role(process)
+        if kind == "calcite":
+            threads["main"] = task / str(process.pid) / "schedstat"
+        elif kind == "jvm":
+            role = "main" if process == processes[0] else "worker"
+            for name in task.glob("*/comm"):
+                try:
+                    if name.read_text().strip() == "Server thread":
+                        threads[role] = name.with_name("schedstat")
+                        break
+                except FileNotFoundError:
+                    # A JVM service thread may exit during enumeration.
+                    continue
+    return {role: path for role, path in threads.items() if path.is_file()}
+
+
+def scheduling(threads):
+    times = {}
+    for role, path in threads.items():
+        running, waiting, _ = map(int, path.read_text().split())
+        times[f"{role}_run_ns"] = running
+        times[f"{role}_runqueue_ns"] = waiting
+    return times
+
+
+def snapshot(processes):
     cpu = 0.0
-    rss = pss = swap = 0
+    memory = dict(rss=0, pss=0, swap=0, jvm_pss=0, calcite_pss=0, supervisor_pss=0, other_pss=0)
     for process in processes:
         times = process.cpu_times()
         cpu += times.user + times.system
-        memory = process.memory_full_info()
-        rss += memory.rss
-        pss += memory.pss
-        swap += memory.swap
-    return {p.pid for p in processes}, cpu, rss / 2**20, pss / 2**20, swap / 2**20
+        pages = process.memory_full_info()
+        memory["rss"] += pages.rss
+        memory["pss"] += pages.pss
+        memory["swap"] += pages.swap
+        memory[f"{process_role(process)}_pss"] += pages.pss
+    return cpu, memory
 
 
 @contextmanager
-def resources(server):
+def resources(server, clients):
     sample = {}
-    ids, cpu, rss, pss, swap = snapshot(server)
+    processes = [server, *server.children(recursive=True)]
+    threads = server_threads(processes)
+    client_start = sum(sum(client.cpu_times()[:2]) for client in clients)
+    cpu, memory = snapshot(processes)
     host = psutil.cpu_times()
+    before = scheduling(threads)
     start = time.monotonic()
     yield sample
     elapsed = time.monotonic() - start
+    after = scheduling(threads)
     end_host = psutil.cpu_times()
-    current, end_cpu, end_rss, end_pss, end_swap = snapshot(server)
-    if current != ids:
+    current = [server, *server.children(recursive=True)]
+    if set(current) != set(processes):
         raise RuntimeError("Server process tree changed during measurement")
+    end_cpu, end_memory = snapshot(current)
+    client_cpu = sum(sum(client.cpu_times()[:2]) for client in clients) - client_start
     busy = end_host.user + end_host.system - host.user - host.system
     sample.update(wall_s=elapsed, cpu_s=end_cpu - cpu, host_busy_cores=busy / elapsed,
-                  rss_mib=(rss + end_rss) / 2, pss_mib=(pss + end_pss) / 2,
-                  swap_mib=(swap + end_swap) / 2)
+                  client_cpu_s=client_cpu, other_busy_cores=(busy - (end_cpu - cpu) - client_cpu) / elapsed)
+    for key, value in memory.items():
+        sample[f"{key}_mib"] = (value + end_memory[key]) / 2 / 2**20
+    for key, value in before.items():
+        sample[key] = after[key] - value
 
 
 async def read_progress(console, args, native, *, sample_meters=False):
@@ -402,7 +474,7 @@ async def factory_sprint(console, args, native, index):
         raise RuntimeError(f"Generation targets already loaded: {area}")
     start, _, before, _ = await read_progress(console, args, native)
     # Index zero warms up the world and worker before sampling the process tree.
-    interval = resources(psutil.Process(console.process.pid)) if index else nullcontext({})
+    interval = resources(psutil.Process(console.process.pid), console.clients) if index else nullcontext({})
     with interval as sample:
         # A frozen 26.4 server resumes for one ordinary tick before the timed ticks.
         console.send(f"tick sprint {args.ticks - 1}")
@@ -437,7 +509,7 @@ async def measure(console, args, native):
             samples.append(await factory_sprint(console, args, native, index))
             continue
         await arm_machine(console, args)
-        with resources(server) as sample:
+        with resources(server, console.clients) as sample:
             console.send(f"tick sprint {args.ticks}")
             report = await console.expect(SPRINT, 240)
         await check_machine(console, args)
@@ -451,7 +523,7 @@ async def measure(console, args, native):
         await asyncio.sleep(2)
     else:
         await arm_machine(console, args)
-    with resources(server) as realtime:
+    with resources(server, console.clients) as realtime:
         start, before, counters, _ = await read_progress(console, args, native, sample_meters=True)
         await asyncio.sleep(6)
         end, after, final_counters, live = await read_progress(console, args, native, sample_meters=True)
@@ -515,6 +587,8 @@ async def trial(args, native):
                 await console.expect(r'Done \(.*\)! For help', 240)
                 clients = [sys.executable, str(CLIENT.resolve()), "--port", str(port), "--swing",
                            "--data", str(root / "neoforge-data" if native else args.dist / "neoforge-data")]
+                if args.client_cpus:
+                    clients = ["taskset", "-c", ",".join(map(str, args.client_cpus)), *clients]
                 if args.use_item:
                     clients.append("--use")
                 async with AsyncExitStack() as stack:
@@ -529,6 +603,10 @@ async def trial(args, native):
                         ready = await asyncio.wait_for(group.stdout.readline(), 130)
                         if ready.strip() != b"READY":
                             raise RuntimeError(f"Clients did not join: {ready!r}")
+                        client = psutil.Process(group.pid)
+                        if client.cpu_affinity() != (args.client_cpus or sorted(os.sched_getaffinity(0))):
+                            raise RuntimeError("Client CPU affinity differs from the requested set")
+                        console.clients.append(client)
                     await setup(console, args, native)
                     result = await measure(console, args, native)
                     for group in groups:
@@ -557,6 +635,7 @@ async def main():
     parser.add_argument("--neoforge", type=Path, required=True)
     parser.add_argument("--players", type=int, help="default: 32 with --factory, otherwise 16")
     parser.add_argument("--client-processes", type=int, default=1, help="processes sharing the protocol clients")
+    parser.add_argument("--client-cpus", type=client_cpus, help="separate logical CPUs, e.g. 12,13,14,15")
     parser.add_argument("--groups", type=int, default=1, help="player groups spaced 256 blocks apart")
     parser.add_argument("--ticks", type=int, default=10000)
     parser.add_argument("--sprints", type=int, default=3)
@@ -620,7 +699,8 @@ async def main():
         samples = [sample for trial in trials for sample in trial["sprints"]]
         medians[name] = {}
         for phase, rows in [("sprints", samples), ("realtime", [trial["realtime"] for trial in trials])]:
-            medians[name][phase] = {key: statistics.median(row[key] for row in rows) for key in rows[0]}
+            medians[name][phase] = {key: statistics.median(row[key] for row in rows)
+                                    for key in rows[0] if all(key in row for row in rows)}
     print(json.dumps(dict(arguments=vars(args), jars=jars, jvm=native_jvm(), cpus=sorted(os.sched_getaffinity(0)),
                           medians=medians, trials=results), indent=2, default=str))
 
