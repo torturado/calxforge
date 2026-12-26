@@ -15,6 +15,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,6 +65,9 @@ final class ModRuntime {
     private final Map<UUID, Player> players = new HashMap<>();
     private ServerSocketChannel listener;
     private FeatureBridge features;
+    private static final byte[] FAILED_BATCH = new byte[Integer.BYTES];
+    private byte[] lastBatch;
+    private byte[] lastReply;
     private CommandDispatcher<CommandSourceStack> commands;
     private Set<String> vanilla;
 
@@ -183,6 +187,14 @@ final class ModRuntime {
     }
 
     private byte[] dispatch(MinecraftServer server, byte[] request) {
+        // Calcite sends one request at a time and retries immediately on a
+        // broken reply. Never run the same tick or transfer twice. A failed
+        // callback can also have side effects, so cache a zero-length failure.
+        if (lastBatch != null) {
+            if (Arrays.equals(lastBatch, request)) return lastReply;
+            lastBatch = null;
+            lastReply = null;
+        }
         var in = new FriendlyByteBuf(Unpooled.wrappedBuffer(request));
         var out = new FriendlyByteBuf(Unpooled.buffer(256, 1048576));
         try {
@@ -196,9 +208,14 @@ final class ModRuntime {
                 FeatureRuntime.writeStats(out);
                 return ByteBufUtil.getBytes(out);
             }
-            if (NATIVE && event.equals("machines")) {
+            if (NATIVE && event.equals("machines_v2")) {
+                lastBatch = request;
+                lastReply = FAILED_BATCH;
+                out.writeInt(0);
                 MachineRuntime.tickBatch(server, in, out);
-                return ByteBufUtil.getBytes(out);
+                out.setInt(0, out.writerIndex() - Integer.BYTES);
+                lastReply = ByteBufUtil.getBytes(out);
+                return lastReply;
             }
             if (NATIVE && event.equals("machine_unload")) {
                 var dimension = ResourceKey.create(Registries.DIMENSION, Identifier.parse(in.readUtf()));

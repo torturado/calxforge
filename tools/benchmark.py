@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from collections import Counter, deque
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 import hashlib
 import json
 import math
@@ -260,14 +260,27 @@ async def launch(command, root):
         yield process
     finally:
         if process.returncode is None:
-            process.terminate()
+            # A failed launcher can exit while Calcite still holds the output
+            # pipe open. Keep the child handles before requesting shutdown.
+            launcher = None
+            children = set()
+            with suppress(psutil.NoSuchProcess):
+                launcher = psutil.Process(process.pid)
+                children.update(launcher.children(recursive=True))
+            with suppress(ProcessLookupError):
+                process.terminate()
             try:
                 await asyncio.wait_for(process.communicate(), 65)
             except TimeoutError:
-                for child in psutil.Process(process.pid).children(recursive=True):
-                    child.kill()
-                process.kill()
-                await process.wait()
+                if launcher is not None:
+                    with suppress(psutil.NoSuchProcess):
+                        children.update(launcher.children(recursive=True))
+                for child in children:
+                    with suppress(psutil.NoSuchProcess):
+                        child.kill()
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.communicate()
 
 
 async def arm_machine(console, args):

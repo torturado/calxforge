@@ -52,6 +52,8 @@ final class MachineRuntime {
     private long revision;
     private boolean clientUpdate;
     private CompoundTag saved;
+    // Only a subsequent batch carrying our revision acknowledges a sent checkpoint.
+    private boolean checkpointInBatch;
     private BlockState savedState;
     private long gameTime;
     private int power;
@@ -225,6 +227,7 @@ final class MachineRuntime {
     private CompoundTag checkpoint() {
         var tag = saveData();
         saved = tag.copy();
+        checkpointInBatch = false;
         return tag;
     }
 
@@ -264,7 +267,10 @@ final class MachineRuntime {
             out.setInt(0, i + 1);
         }
         // A failed serialization must leave the entire batch on its previous checkpoint.
-        checkpoints.forEach((machine, tag) -> machine.saved = tag);
+        checkpoints.forEach((machine, tag) -> {
+            machine.saved = tag;
+            machine.checkpointInBatch = false;
+        });
     }
 
     private static ServerLevel readLevel(MinecraftServer server, FriendlyByteBuf in) {
@@ -301,8 +307,8 @@ final class MachineRuntime {
             saved = reused ? cached.saved : readSaved(in);
             power = in.readUnsignedByte();
             face = in.readBoolean() ? in.readEnum(Direction.class) : null;
-            var ops = level.registryAccess().createSerializationContext(NbtOps.INSTANCE);
-            stack = face == null ? ItemStack.EMPTY : in.readWithCodec(ops, ItemStack.CODEC, quota);
+            stack = face == null ? ItemStack.EMPTY : in.readWithCodec(
+                    level.registryAccess().createSerializationContext(NbtOps.INSTANCE), ItemStack.CODEC, quota);
             extract = in.readBoolean();
             height = in.readInt();
             if (power > 15 || (face != null && stack.getCount() != 1)
@@ -337,9 +343,19 @@ final class MachineRuntime {
             var level = location.level();
             var entity = machine.entity;
             boolean stateChanged = entity.getBlockState() != state;
-            boolean save = checkpoint || !reused || accepted || !extracted.isEmpty() || stateChanged;
-            out.writeBoolean(accepted);
-            out.writeNbt(save ? machine.checkpoint() : null);
+            boolean full = !reused || accepted || !extracted.isEmpty() || stateChanged;
+            CompoundTag tag = null;
+            boolean unchanged = false;
+            if (checkpoint || full) {
+                tag = machine.saveData();
+                unchanged = !full && machine.checkpointInBatch && saved == machine.saved && saved.equals(tag);
+                if (!unchanged) machine.saved = tag.copy();
+                machine.checkpointInBatch = true;
+            }
+            // Status 2 confirms the saved data for this revision. A null tag
+            // with status 0 still leaves an outstanding checkpoint.
+            out.writeByte(unchanged ? 2 : accepted ? 1 : 0);
+            out.writeNbt(unchanged ? null : tag);
             boolean update = !reused || stateChanged || machine.clientUpdate;
             machine.clientUpdate = false;
             out.writeNbt(update ? entity.getUpdateTag(level.registryAccess()) : null);
@@ -396,9 +412,17 @@ final class MachineRuntime {
             frames.add(frame);
         }
         int neighbors = readCount(in);
+        var palette = new ArrayList<BlockState>();
         for (int i = 0; i < neighbors; i++) {
             var pos = readPos(in);
-            var state = in.readWithCodec(NbtOps.INSTANCE, BlockState.FULL_CODEC, NbtAccounter.defaultQuota());
+            int index = in.readVarInt();
+            if (index < 0 || index > palette.size()) {
+                throw new IllegalArgumentException("Invalid neighbor palette index " + index);
+            }
+            if (index == palette.size()) {
+                palette.add(in.readWithCodec(NbtOps.INSTANCE, BlockState.FULL_CODEC, NbtAccounter.defaultQuota()));
+            }
+            var state = palette.get(index);
             var previous = blocks.putIfAbsent(pos, new BlockInteraction.Snapshot(state, null, 0));
             if (previous != null && previous.state() != state) {
                 throw new IllegalArgumentException("Conflicting neighbor at " + pos);

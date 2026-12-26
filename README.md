@@ -39,8 +39,9 @@ The build starts a temporary NeoForge server to export registries, tags, recipes
 - A mod item can also create one persistent custom entity inside that view. The worker runs the original join event and `onAddedToLevel` callback. Calcite validates the saved type, UUID, position, loaded chunk and permissions, then registers the entity and sends it to nearby clients. The worker derives local difficulty from Calcite's difficulty, clock, chunk inhabited times and the moon brightness at the center of the view. A batch that combines a spawn with block changes or includes passengers is rejected.
 - For summonable `PathfinderMob` types with ground navigation, the exporter checks for inherited `Entity.move` and `LivingEntity.travel`. Calcite runs its native movement and collision code for these mobs when unmounted, including saved gravity attributes and the standard `FloatGoal` when present. `NoAI` disables this motion. Navigation decisions, mod-specific goals and damage processing for these entities remain outside this path.
 - Calcite schedules server and level events and batches [mod block entity tickers](tools/machines.calx) by dimension. The worker exposes the scheduled machines to one another, including sided capabilities, adjacent states, vertical clearance and redstone power. A native hopper can offer one item or pull one from the machine above into an empty slot. Calcite validates the reply and saves machine and client data with the chunk.
-- The worker keeps block entities alive between ticks. Calcite sends a revision with current inputs, neighbors and power. Each batch runs the level's Pre and Post events around the mod tickers, including empty batches for ticking levels without machines. Server events bracket the active levels.
-- The worker returns full save data on first load, a block state change, a hopper transfer or a recovery journal checkpoint. Other ticks can update the client independently. Reads, menus, saves, unload and shutdown request outstanding data in pages of up to 1 MiB. Calcite defers saves and unloads when a live revision is unavailable. A missing reference can be rebuilt from a current checkpoint.
+- The worker keeps block entities alive between ticks. Calcite sends a revision with current inputs, neighbors and power. The first occurrence of each neighboring block state defines a palette entry with its full properties. Later positions in that batch reference the entry by index. Each batch runs the level's Pre and Post events around the mod tickers, including empty batches for ticking levels without machines. Server events bracket the active levels.
+- If a level batch loses its request or receives a missing or incomplete reply, Calcite holds the tick and retries the same bytes with backoff. The worker keeps the last batch and its reply until a different request arrives. An identical retry receives the original bytes without running another tick or moving items twice. The delivery budget is the initial timeout (250 ms or 2 s for machines, 2.5 s for empty batches) plus 2.5 s. Loss of the worker or an outage beyond that budget can leave a pending revision unavailable and prevent a clean save.
+- The worker returns full save data on first load, a block state change or a hopper transfer. At a journal checkpoint it calls the mod's save method. When the data equals the last checkpoint acknowledged by Calcite, the worker confirms the revision and Calcite keeps its saved copy. An explicit snapshot or menu save requires a full tag at the next checkpoint. Other ticks can update the client independently. Reads, menus, saves, unload and shutdown request outstanding data in pages of up to 1 MiB. Calcite defers saves and unloads when a live revision is unavailable. A missing reference can be rebuilt from a current checkpoint.
 - [Play packets and menus](tools/dumper/src/com/calcite/dumper/MenuRuntime.java) use the mod's original handlers and packet codecs. At login the worker dispatches NeoForge's datapack sync event and sends the requested recipes. Calcite forwards negotiated channels for each session. Open menus receive a fresh snapshot of the target block after a range check.
 - The build exports entity type properties and reads registered feature placements after biome modifiers. Calcite generates compatible placements in vanilla biomes. Check the build's `[worldgen]` messages for unsupported codecs.
 
@@ -65,6 +66,10 @@ For summonable miscellaneous entities, the export server inspects a detached ins
 In a normal world we placed a wind generator at (4, 240, 4), a universal cable at (5, 240, 4) and an enrichment chamber with one iron ore at (6, 240, 4). A hopper beneath the chamber fed a chest. All three machines started empty of energy. After 400 ticks, both Calcite and stock NeoForge had two iron dust in the chest, an empty hopper and 3, 0 and 197 FE in the generator, cable and chamber respectively. We removed the force-load ticket, saved, restarted Calcite and checked the same values before resuming the game clock. Another 100 ticks took the chamber to 497 FE. Removing the cable stopped the transfer for the next 100 ticks.
 
 We also interrupted the worker connection during processing, with the journal interval temporarily extended to 1,200 ticks to keep changes pending. The server rejected a flush and deferred unloading. Once reconnected, it retrieved three snapshots. After saving, reloading the chunk and restarting, the chamber retained one ore, 96 progress and 3 FE. With the original menu open, switching to high held progress at 96 for 20 ticks while energy rose to 63 FE. Switching to low and locking the hopper let us collect two dust from the output slot after another restart.
+
+With the default five-tick journal, we truncated a checkpoint reply, dropped its first replay and lost six consecutive replies to an ordinary tick. We then discarded a separate snapshot after serialization. The next checkpoint sent the full chamber data. After unloading and reloading the chunk and restarting the server, the chamber still held one ore, 100 progress and 7 FE. We dropped two consecutive replies to the first batch containing the output. All three batches recovered with byte-identical replies. The chest contained two iron dust after 400 ticks and still contained two after another 100 ticks.
+
+With no machines loaded, we dropped a request, dropped a reply and truncated another reply. A diagnostic adapter recorded all 120 server and level events in order over 20 ticks with the Overworld and Nether active. With only the Nether active, it recorded all 80 events. The machine counters stayed at zero in both runs.
 
 With [Skniro's Nether and End Ores](https://modrinth.com/mod/skniros-nether-end-ores/version/bdvnPSJi) added, a normal world with seed `12345` generated 2,520 mod blocks in the Nether and 756 in the End. Counts use the saved block palettes and indices of the 16 full chunks from (0, 0) through (3, 3) in each dimension.
 
@@ -268,6 +273,40 @@ Use `CALXFORGE_GC=default` for the default collector or `--groups 1` to place al
 To measure background work during ordinary play, replace `--flush-control` with `--steady-control`. This leaves the players and machines running for 30 more seconds at 20 TPS before repeating the six-second window. Both controls require `--factory`.
 
 The `post_sprint` interval starts after the last timed sprint and its chunk wait. It includes activity and output checks, ticket removal, clearing and resetting the factory, both live windows and the time between them. Use this interval to compare total CPU after the sprint. Adding either live window would count its CPU twice. The `between` sample checks client inputs, game time and native machine callbacks during the middle 30 seconds. Chamber meters can reset as recipes complete during this longer interval.
+
+### Mixed pack with a neighbor palette and checkpoint confirmations
+
+Use the mixed factory command with `--steady-control` for both collectors. For the flat world, use the extended 2,000-tick command with the mixed pack paths and add `--client-processes 4 --client-cpus 12,13,14,15`. Each series ran on an i5-13500 with JDK 25, 21 original server JARs, 32 clients in eight groups and the five-tick journal. We used two pairs of fresh processes in opposite orders. Medians cover six flat or four factory sprints per server and two samples of each live window. CPU and proportional memory include the JVM and supervisor.
+
+| Load and GC | Server | Sprint CPU (s) | Sprint PSS (MiB) | Sprint MSPT | Elapsed (s) | First live CPU (s) | Post-sprint CPU (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flat, Serial | NeoForge | 6.455 | 1360.7 | 1.665 | 3.391 | 2.190 | — |
+| Flat, Serial | Calcite | 4.575 | 1004.9 | 1.020 | 2.155 | 1.305 | — |
+| Factory, Serial | NeoForge | 22.255 | 2143.7 | 4.260 | 8.538 | 4.250 | 40.280 |
+| Factory, Serial | Calcite | 18.325 | 1513.1 | 4.080 | 7.603 | 6.075 | 30.495 |
+| Factory, default | NeoForge | 21.075 | 1990.2 | 3.760 | 7.608 | 4.175 | 39.210 |
+| Factory, default | Calcite | 18.795 | 1878.6 | 4.275 | 7.955 | 6.230 | 30.680 |
+
+Every factory sprint produced 120 dust and loaded 16 requested chunks. Each native sprint made 64,800 mod ticker calls. Compared with `7ced18c`, requests fell from 3,608,304 to 2,249,304 bytes per sprint. With the default collector median replies fell from 4,635,612 to about 2,964,970 bytes. Native sprint MSPT changed from 4.280 to 4.275 with the default collector and from 4.145 to 4.080 with Serial GC.
+
+The table below covers the later six-second factory window after 30 more seconds at 20 TPS and the sole flat-world window. Percentiles use the last 100 ticks of each window. Clients stayed in their original groups throughout.
+
+| Load and GC | Server | CPU (s) | PSS (MiB) | P50 (ms) | P95 (ms) | P99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Flat, Serial | NeoForge | 2.190 | 1372.2 | 7.35 | 10.55 | 57.90 |
+| Flat, Serial | Calcite | 1.305 | 1006.3 | 5.00 | 10.00 | 25.05 |
+| Factory, Serial | NeoForge | 5.315 | 2179.9 | 15.65 | 26.90 | 39.80 |
+| Factory, Serial | Calcite | 3.400 | 1507.0 | 13.15 | 18.75 | 28.15 |
+| Factory, default | NeoForge | 5.170 | 2052.0 | 13.95 | 27.25 | 31.20 |
+| Factory, default | Calcite | 3.340 | 1870.4 | 12.70 | 16.75 | 25.40 |
+
+For the factory with Serial GC, CPU relative to stock NeoForge changed by +42.9% in the first six seconds of live play, −36.0% in the later six seconds and −24.3% over the entire post-sprint interval. The corresponding changes with the default collector were +49.2%, −35.4% and −21.8%.
+
+Sprint inputs follow wall time. In the Serial GC factory runs the median counts were 5,512 turns and 144 item uses on NeoForge and 4,924 turns and 128 uses on Calcite. In a separate control each player sent 120 rotations, six punches and three item uses. Both servers reported the expected yaw and XP for all 32 players after each round. Each factory produced 120 dust.
+
+Factory sprint MSPT rose 13.7% with the default collector and fell 4.2% with Serial GC relative to NeoForge. An earlier paired series before adding retries for empty levels measured a 3.0% increase with Serial GC. The factory's later live window showed lower CPU, PSS and median tick time in both series with both collectors.
+
+Host load, JVM memory use and ambient entities varied between starts. In separate diagnostic runs we compared dropped item ages by UUID across two sprints. The sum of observed age increments was 8.0% lower in Calcite in the first pair and 13.8% higher in the reverse pair. The totals include the end ages of new items. Merges and short-lived items can hide work.
 
 ### Mixed pack after the terrain and machine changes
 

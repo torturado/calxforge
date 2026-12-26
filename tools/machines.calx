@@ -6,6 +6,7 @@ import nbt.tag.{Accounter, MAX_DEPTH, Tag}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.runtime.{worker_call}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
+import std.thread
 import std.time.{Instant}
 import world.menu.{count_of}
 import world.pos.{BlockPos}
@@ -94,6 +95,7 @@ impl MachineStats {
 
 pub struct MachineResult {
     pub revision: i64
+    pub pending: bool
     pub extracted: Tag?
     pub accepted: bool
     pub saved: JavaHashMap<String, Tag>?
@@ -124,15 +126,22 @@ pub fn profile(socket: String, stats: MachineStats) -> String? {
 
 pub fn level_tick(socket: String, dimension: String, time: i64, flags: u8) -> bool {
     var w = Writer.new()
-    w.string("machines", 16)
+    w.string("machines_v2", 16)
     w.string(dimension, 32767)
     w.i64(time)
     w.u8(flags)
     w.varint(0)
     w.varint(0)
     if w.problem() != none { return false }
-    let bytes = worker_call(socket, w.into_bytes()) else return false
-    return bytes.len() == 25 and bytes[0] == 0
+    // Level-only traffic is timed separately from machine batches.
+    var stats = MachineStats {}
+    let ok(reply) = deliver_batch(socket, w.into_bytes(), 2500, mut stats) else return false
+    var r = reply else return false
+    let ok(count) = r.varint() else return false
+    let ok(revision) = r.i64() else return false
+    let ok(java) = r.i64() else return false
+    let ok(codecs) = r.i64() else return false
+    return count == 0 and revision > 0 and codecs >= 0 and java >= codecs and r.left() == 0
 }
 
 fn read_fields(r: mut Reader, depth: i32) -> JavaHashMap<String, Tag>? ! DecodeError {
@@ -184,10 +193,12 @@ pub fn unload_machine(socket: String, dimension: String, pos: BlockPos) -> bool 
     return bytes.len() == 1 and bytes[0] == 1
 }
 
-fn read_result(r: mut Reader, f: Facts, items: ItemCodecs, frame: MachineFrame, revision: i64, full: bool) -> MachineResult ! DecodeError {
+fn read_result(r: mut Reader, f: Facts, items: ItemCodecs, frame: MachineFrame, revision: i64, full: bool, checkpoint: bool) -> MachineResult ! DecodeError {
     let state = frame.state
-    let accepted = try r.u8()
-    if accepted > 1 or (accepted == 1 and frame.offer == none) {
+    let status = try r.u8()
+    let accepted = status == 1
+    let unchanged = status == 2
+    if status > 2 or (accepted and frame.offer == none) {
         fail DecodeError { message: "Invalid machine input" }
     }
     let saved = try read_fields(mut r, 2)
@@ -213,10 +224,15 @@ fn read_result(r: mut Reader, f: Facts, items: ItemCodecs, frame: MachineFrame, 
         }
         extracted = some(stack)
     }
-    if saved == none and (full or frame.revision == 0 or accepted == 1 or extracted != none or state != next) {
+    if unchanged and (not checkpoint or saved != none) {
+        fail DecodeError { message: "Invalid checkpoint confirmation" }
+    }
+    let pending = saved == none and not unchanged
+    let requires_tag = full or frame.revision == 0 or accepted or extracted != none or state != next
+    if (pending and checkpoint) or (saved == none and requires_tag) {
         fail DecodeError { message: "Missing machine save" }
     }
-    return MachineResult { revision: revision, accepted: accepted == 1, saved: saved, client: client, state: next, extracted: extracted }
+    return MachineResult { revision: revision, pending: pending, accepted: accepted, saved: saved, client: client, state: next, extracted: extracted }
 }
 
 pub fn machine_batch(socket: String, dimension: String, time: i64, f: Facts, items: ItemCodecs,
@@ -224,7 +240,7 @@ pub fn machine_batch(socket: String, dimension: String, time: i64, f: Facts, ite
                      flags: u8, stats: mut MachineStats, full: bool = false) -> List<MachineResult>? ! DecodeError {
     let start = unsafe { Instant.now() }
     var w = Writer.new()
-    w.string("machines", 16)
+    w.string("machines_v2", 16)
     w.string(dimension, 32767)
     w.i64(time)
     w.u8(flags)
@@ -256,26 +272,32 @@ pub fn machine_batch(socket: String, dimension: String, time: i64, f: Facts, ite
     }
     let writing_neighbors = unsafe { Instant.now() }
     w.varint(i32.wrap(neighbors.len()))
+    // Define each state at its first position. Indices are local to this batch,
+    // so a changed block or a retried snapshot needs no cache invalidation.
+    var palette = Map<u32, i32>()
     for (pos, state) in neighbors {
         write_pos(mut w, pos)
-        let at = w.len()
-        w.nbt(f.codec.encode_full(state))
-        nbt += w.len() - at
+        if let index = palette.get(state) {
+            w.varint(index)
+        } else {
+            let index = i32.wrap(palette.len())
+            palette.insert(state, index)
+            w.varint(index)
+            let at = w.len()
+            w.nbt(f.codec.encode_full(state))
+            nbt += w.len() - at
+        }
     }
     stats.neighbor_codec_ns += unsafe { Instant.now() }.nanos_since(writing_neighbors)
     if w.problem() != none or w.len() > 2097152 { fail DecodeError { message: "Invalid machine batch" } }
-    stats.calls += 1
-    stats.sent += u64(w.len() + 4)
     let request = w.into_bytes()
-    let sent = unsafe { Instant.now() }
-    let response = worker_call(socket, request, timeout)
+    stats.native_ns += unsafe { Instant.now() }.nanos_since(start)
+    let reply = try deliver_batch(socket, request, timeout, mut stats) else return none
     let received = unsafe { Instant.now() }
-    stats.elapsed += received.nanos_since(sent)
-    let bytes = response else return none
-    stats.received += u64(bytes.len())
-    var r = Reader.new(bytes)
+    var r = reply
     let size = try r.varint()
-    if size == -1 and not full and r.left() == 0 {
+    if size == -1 and r.left() == 0 {
+        if full { fail DecodeError { message: "Missing live machine revision" } }
         return try machine_batch(socket, dimension, time, f, items, frames, neighbors, flags, mut stats, true)
     }
     let revision = try r.i64()
@@ -283,8 +305,8 @@ pub fn machine_batch(socket: String, dimension: String, time: i64, f: Facts, ite
     var results = List<MachineResult>()
     for frame in frames {
         let at = r.left()
-        results.push(try read_result(mut r, f, items, frame, revision, (full and not frame.pending) or (flags & 4) != 0))
-        // Except for the acceptance byte the entire reply frame is NBT.
+        results.push(try read_result(mut r, f, items, frame, revision, full and not frame.pending, (flags & 4) != 0))
+        // Except for the status byte the entire reply frame is NBT.
         nbt += at - r.left() - 1
     }
     let java = try r.i64()
@@ -293,7 +315,40 @@ pub fn machine_batch(socket: String, dimension: String, time: i64, f: Facts, ite
     stats.java += u64.wrap(java)
     stats.codecs += u64.wrap(codecs)
     stats.nbt += u64(nbt)
-    stats.native_ns += sent.nanos_since(start) + unsafe { Instant.now() }.nanos_since(received)
+    stats.native_ns += unsafe { Instant.now() }.nanos_since(received)
     stats.callbacks += u64(results.len())
     return some(results)
+}
+
+// Keep the frame and hopper reservations on this tick. Retry only missing
+// or truncated replies, sharing one worker timeout across all retries.
+fn deliver_batch(socket: String, request: List<u8>, timeout: u64, stats: mut MachineStats) -> Reader? ! DecodeError {
+    let delivery = unsafe { Instant.now() }
+    let budget = timeout + 2500
+    var delay: u64 = 0
+    var remaining = timeout
+    loop {
+        stats.calls += 1
+        stats.sent += u64(request.len() + 4)
+        let sent = unsafe { Instant.now() }
+        let response = worker_call(socket, request, remaining)
+        let received = unsafe { Instant.now() }
+        stats.elapsed += received.nanos_since(sent)
+        if let bytes = response {
+            stats.received += u64(bytes.len())
+            var r = Reader.new(bytes)
+            if let ok(length) = r.i32() {
+                if length == 0 { fail DecodeError { message: "Machine worker rejected batch" } }
+                if length < i32.wrap(r.left()) or length > 1048572 {
+                    fail DecodeError { message: "Invalid machine reply length" }
+                }
+                if length == i32.wrap(r.left()) { return some(r) }
+            }
+        }
+        let elapsed = received.nanos_since(delivery) / 1000000
+        if elapsed + delay >= budget { return none }
+        if delay > 0 { unsafe { thread.sleep(delay * 1000000) } }
+        remaining = budget - elapsed - delay
+        delay = if delay == 0 { 5 } else { (delay * 2).min(100u64) }
+    }
 }

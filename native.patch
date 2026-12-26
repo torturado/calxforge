@@ -239,7 +239,7 @@
          if self.columns.hopper_batch == none and (self.columns.block_entities.contains(k) or self.live_vib_chunks.contains(k)) {
              if not self.columns.block_entities.contains(k) {
                  if self.columns.ensure_block_entities(k) {
-@@ -38461,13 +38501,254 @@
+@@ -38461,13 +38501,250 @@
  }
 
  impl Level {
@@ -365,10 +365,6 @@
 +        return neighbors
 +    }
 +
-+    pub fn machines_queued(self) -> bool {
-+        return not self.machine_queue.is_empty()
-+    }
-+
 +    /// Take one snapshot after native block entity ticks. A hopper can be both an
 +    /// output and a neighbor's input, so reserve each inventory only once.
 +    pub fn flush_machines(mut self, flags: u8) -> List<(BlockPos, u32, u32)> {
@@ -469,7 +465,7 @@
 +            if let last = mut self.machine_snapshots.find(pos.pack()) {
 +                last.revision = result.revision
 +                last.state = result.state
-+                last.pending = result.saved == none
++                last.pending = result.pending
 +                if let saved = result.saved { last.saved = saved.copy() }
 +                if let client = result.client { last.client = some(Tag.Compound(client.copy())) }
 +            } else {
@@ -632,9 +628,9 @@
 +                if d == active[active.len() - 1] { flags |= 2 }
 +                if self.journal_every > 0 and self.journal_in <= 1 { flags |= 4 }
 +                let began = unsafe { Instant.now() }
-+                let had_machines = self.levels[d].machines_queued()
++                let batches = self.levels[d].machine_stats.ticks
 +                let changes = self.levels[d].flush_machines(flags)
-+                if had_machines {
++                if self.levels[d].machine_stats.ticks != batches {
 +                    self.levels[d].machine_stats.machines_ns += unsafe { Instant.now() }.nanos_since(began)
 +                }
 +                for (pos, state, next) in changes {
