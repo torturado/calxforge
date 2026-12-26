@@ -115,7 +115,7 @@ export_mode=$mode
 export_flags=()
 if [[ $mode == native ]]; then
     export_mode=runtime
-    export_flags+=(-Dcalxforge.worldgen=true)
+    export_flags+=(-Dcalxforge.worldgen=true -Dcalxforge.native=true)
 fi
 (
     cd reference

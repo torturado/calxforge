@@ -236,7 +236,7 @@ def content_definitions(dump, runtime):
             raise ValueError(f"{name}: Calcite requires nonnegative entity dimensions")
         if entity["tracking_range"] < 0 or entity["update_interval"] < 1:
             raise ValueError(f"{name}: Calcite requires tracking_range >= 0 and update_interval >= 1")
-        by_namespace[ns].append(("entity_type", name, encode_tag(comp({
+        definition = {
             "width": ("float", entity["width"]),
             "height": ("float", entity["height"]),
             "eye_height": ("float", entity["eye_height"]),
@@ -248,7 +248,11 @@ def content_definitions(dump, runtime):
             "sync_velocity": ("byte", entity["sync_velocity"]),
             "saved": ("byte", entity["saved"]),
             "held": ("list_double", entity["held"]),
-        }))))
+        }
+        if entity.get("boat_motion"):
+            definition["boat_motion"] = ("byte", True)
+            definition["no_gravity"] = ("byte", entity["no_gravity"])
+        by_namespace[ns].append(("entity_type", name, encode_tag(comp(definition))))
     return by_namespace
 
 

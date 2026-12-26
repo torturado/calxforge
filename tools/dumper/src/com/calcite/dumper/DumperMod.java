@@ -14,7 +14,10 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Unit;
 import net.minecraft.world.entity.EntityAttachment;
+import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.*;
@@ -124,6 +127,9 @@ public class DumperMod {
                             eo.put("codec", componentCodec(component));
                         } else if (e.getValue() instanceof EntityType<?> type) {
                             exportEntityType(type, eo);
+                            if (ModRuntime.NATIVE && type.getCategory() == MobCategory.MISC && type.canSummon()) {
+                                exportMotion(event.getServer().overworld(), type, eo);
+                            }
                         }
                         custom.add(eo);
                     }
@@ -254,7 +260,20 @@ public class DumperMod {
         }
     }
 
-    // Read the registered defaults without constructing an entity or running its spawn logic.
+    // getBaseClass() returns Entity.class. Inspect a detached instance at export
+    // time so a mod's registry name and optional tags play no role in physics.
+    private static void exportMotion(ServerLevel level, EntityType<?> type, Map<String, Object> entry) {
+        try {
+            if (type.create(level, EntitySpawnReason.LOAD) instanceof AbstractBoat boat && !boat.noPhysics) {
+                entry.put("boat_motion", true);
+                entry.put("no_gravity", boat.isNoGravity());
+            }
+        } catch (RuntimeException exception) {
+            System.getLogger(DumperMod.class.getName()).log(System.Logger.Level.WARNING,
+                    "Could not inspect motion for " + entry.get("id"), exception);
+        }
+    }
+
     private static void exportEntityType(EntityType<?> type, Map<String, Object> entry) {
         var dimensions = type.getDimensions();
         entry.put("width", dimensions.width());

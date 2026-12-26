@@ -798,6 +798,15 @@
                  if not self.container_valid(con) {
                      invalidate = true
                      self.close_and_tell(mut con)
+@@ -94736,7 +94855,7 @@
+             let e = r.value.named(REGISTRY_ENTITY_TYPE, name) else return none
+             let PluginDef.Entity(def) = e.def else return none
+             let template = if let (id, _) = def.template { some(id) } else { none }
+-            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval, callbacks: def.callbacks, template: template, display: def.display != none, deltas: def.sync_velocity, no_gravity: def.no_gravity, no_physics: def.no_physics, held: def.held, saved: def.saved, solo_rider: def.solo_rider, attached: def.attached, pickable: def.pickable, ignore_rider_moves: def.ignore_rider_moves }
++            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval, callbacks: def.callbacks, template: template, display: def.display != none, deltas: def.sync_velocity, no_gravity: def.no_gravity, no_physics: def.no_physics, boat_motion: def.boat_motion, held: def.held, saved: def.saved, solo_rider: def.solo_rider, attached: def.attached, pickable: def.pickable, ignore_rider_moves: def.ignore_rider_moves }
+             return some((i32.wrap(e.id), e.name.copy(), facts))
+         }
+         return none
 @@ -95583,6 +95702,16 @@
          if not to_ask.is_empty() { self.ask_hidden_batch(d, to_ask) }
      }
@@ -1069,3 +1078,177 @@
      }
 
      // Has the live instances with block entities in the chunks of `batch`, which the player of
+--- a/src/world/boat.calx
++++ b/src/world/boat.calx
+@@ -150,6 +150,33 @@
+     pub loot_seed: i64 = 0
+ }
+
++/// Only the previous contact and fall speed carry over between unsteered moves.
++pub struct BoatMotion {
++    status: i32 = NO_STATUS
++    last_yd: f64 = 0.0
++}
++
++impl BoatMotion {
++    /// Reuse AbstractBoat movement while the custom entity keeps its own
++    /// identity, metadata and inventory. No vanilla drops or paddle events.
++    pub fn drift<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, body: own Body, kind: String, fast_lava: bool, sounds: mut List<EntitySound>) -> Body {
++        var boat = Boat { body: body, data: boat_data(), kind: kind.copy(), old_status: self.status, last_yd: self.last_yd }
++        boat.body.no_physics = false
++        boat.status = boat.find_status(f, m, blocks)
++        _ = boat.body.update_fluids(f, t, blocks, fast_lava, false, mut sounds)
++        boat.body.first_tick = false
++        boat.float_boat(f, m, blocks)
++        let (vx, vy, vz) = (boat.body.vx, boat.body.vy, boat.body.vz)
++        boat.move_boat(f, m, t, blocks, vx, vy, vz)
++        let moves = boat.body.final_moves()
++        boat.fall_after(risen(moves))
++        self.status = boat.status
++        self.last_yd = boat.last_yd
++        boat.body.no_physics = true
++        return boat.body
++    }
++}
++
+ impl Boat {
+     // `Entity`'s fields, its random first, then its UUID, at x, y, z, of the type `kind`.
+     fn made(id: i32, seed: i64, x: f64, y: f64, z: f64, kind: own String) -> Boat {
+--- a/src/world/custom_entity.calx
++++ b/src/world/custom_entity.calx
+@@ -3,11 +3,12 @@
+ /// kept as it was read and saved again as it is, so a plugin's own keys, and keys a later
+ /// version of the plugin wrote, come through a load and a save unchanged.
+ ///
+-/// Like a marker it has no automatic motion, pushes or damage from blocks.
++/// Marker behavior is the default unless the type opts into native movement.
+ module world.custom_entity
+
+ import nbt.tag.{Tag}
+ import server.log.{Entry}
++import world.boat.{BoatMotion}
+ import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, bool_or, int_or}
+ import world.collision.{CollisionBlocks}
+ import world.damage.{DamageTypes}
+@@ -42,6 +43,7 @@
+     pub deltas: bool = true
+     pub no_gravity: bool = false
+     pub no_physics: bool = false
++    pub boat_motion: bool = false
+     pub held: (f64, f64, f64) = (0.0, 0.0, 0.0)
+     /// Whether it's saved with its chunk, `shouldBeSaved`, and whether one player alone on it takes it
+     /// along as they leave, `hasExactlyOnePlayerPassenger` (CAL-2676).
+@@ -66,6 +68,7 @@
+     /// Its type's name.
+     pub name: String
+     pub facts: CustomFacts
++    pub boat_motion: BoatMotion = BoatMotion()
+     pub last_hurt: f32 = 0.0f32
+     /// What it was saved with that isn't among `BODY_KEYS`, in the order it was read.
+     pub kept: List<(String, Tag)> = List<(String, Tag)>()
+@@ -148,6 +151,10 @@
+     pub fn new(kind: i32, name: own String, facts: CustomFacts, id: i32, seed: i64) -> CustomEntity {
+         var body = Body.made(id, seed, 0.0, 0.0, 0.0, facts.width, facts.height, facts.eyes, 0.0)
+         body.no_physics = true
++        if facts.boat_motion {
++            body.gravity = 0.04
++            body.air_drag = 1.0f32
++        }
+         var data = marker_data()
+         if facts.no_gravity {
+             body.no_gravity = true
+--- a/src/world/entities.calx
++++ b/src/world/entities.calx
+@@ -22386,7 +22386,7 @@
+             Entity.Bolt(p) => self.tick_bolt(i, p, f, t, blocks, min_y, fast_lava, mut sounds),
+             Entity.Omen(p) => self.tick_omen(i, p, f, t, blocks, min_y, fast_lava, mut sounds),
+             Entity.Prop(p) => self.tick_prop(i, p, ticks, sounds),
+-            Entity.Custom(c) => self.tick_custom(i, c, blocks, ticks, sounds),
++            Entity.Custom(c) => self.tick_custom(c, f, m, t, blocks, ticks, min_y, fast_lava, mut sounds),
+         }
+     }
+
+@@ -22438,9 +22438,8 @@
+         self.heard = sounds.len()
+     }
+
+-    // A custom entity's tick, which only counts, as a marker's (CAL-1592), then its plugin's
+-    // `tick` where it handles that, which the network calls as the turn ends (CAL-2160).
+-    fn tick_custom<B: Gateways>(mut self, i: usize, c: own CustomEntity, blocks: B, ticks: bool, sounds: List<EntitySound>) {
++    // The network calls plugin callbacks as the turn ends (CAL-2160).
++    fn tick_custom<B: CollisionBlocks + Gateways>(mut self, c: own CustomEntity, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, ticks: bool, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
+         var it = c
+         if ticks {
+             it.tick()
+@@ -22449,15 +22448,23 @@
+             } else if it.body.portal_cooldown > 0 {
+                 it.body.portal_cooldown -= 1
+             }
++            let drifts = it.facts.boat_motion and not it.ghost and it.facts.callbacks & ENTITY_PHYSICS == 0
++            if drifts and not it.body.removed and it.body.vehicle == none and it.body.passengers.is_empty() {
++                if it.body.y < f64(min_y - 64) {
++                    it.body.removed = true
++                } else {
++                    it.body = it.boat_motion.drift(f, m, t, blocks, it.body.copy(), it.name, fast_lava, mut sounds)
++                }
++            }
+             if it.facts.callbacks & (ENTITY_TICK | ENTITY_PHYSICS | ENTITY_COLLIDE) != 0 and not it.body.removed {
+                 self.entity_asks.push(EntityAsk { id: it.body.id, kind: it.kind, x: it.body.x, y: it.body.y, z: it.body.z, ticks: u32.wrap(it.body.tick_count.max(0)) })
+             }
+         }
+         let id = it.body.id
+         let removed = it.body.removed
+-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Custom(it)))
++        self.give_back_custom(it)
+         self.heard = sounds.len()
+-        // A portal took it out of the level.
++        // A portal or the void took it out of the level.
+         if removed { self.remove(id) }
+     }
+
+--- a/src/plugin/registries.calx
++++ b/src/plugin/registries.calx
+@@ -262,6 +262,7 @@
+     pub sync_velocity: bool = true
+     pub no_gravity: bool = false
+     pub no_physics: bool = false
++    pub boat_motion: bool = false
+     pub held: (f64, f64, f64) = (0.0, 0.0, 0.0)
+     pub saved: bool = true
+     pub solo_rider: bool = true
+@@ -2212,7 +2213,7 @@
+
+ /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
+ /// fields, checked against both as `ITEM_KEYS` is.
+-pub const ENTITY_KEYS: [str; 22] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display"]
++pub const ENTITY_KEYS: [str; 23] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "boat_motion", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display"]
+
+ /// The names an entity type's `callbacks` takes, each the bit of its place. The SDK's `@entity`
+ /// checks `callbacks` against the same list, as test.plugin_sdk_content checks.
+@@ -2385,6 +2386,7 @@
+         en.sync_velocity = try bool_or(m, "sync_velocity", en.sync_velocity)
+         en.no_gravity = try bool_or(m, "no_gravity", en.no_gravity)
+         en.no_physics = try bool_or(m, "no_physics", en.no_physics)
++        en.boat_motion = try bool_or(m, "boat_motion", false)
+         en.held = try read_held(m)
+         en.saved = try bool_or(m, "saved", en.saved)
+         en.solo_rider = try bool_or(m, "solo_rider", en.solo_rider)
+--- a/plugins/sdk/attrs.calx
++++ b/plugins/sdk/attrs.calx
+@@ -2408,6 +2408,7 @@
+         ("sync_velocity", "bool", ""),
+         ("no_gravity", "bool", ""),
+         ("no_physics", "bool", ""),
++        ("boat_motion", "bool", ""),
+         ("held", "String", "list of numbers"),
+         ("saved", "bool", ""),
+         ("solo_rider", "bool", ""),
+@@ -3361,7 +3362,7 @@
+ /// `eye_height`, `f32`s, the first two finite literals of 0 or more; `category`, a `String`;
+ /// `tracking_range`, an `i32` literal of at least 0, and
+ /// `update_interval`, one of at least 1; `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`,
+-/// `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` and `ignore_rider_moves`, `bool`s;
++/// `no_physics`, `boat_motion`, `saved`, `solo_rider`, `attached`, `pickable` and `ignore_rider_moves`, `bool`s;
+ /// `pick_item`, a `String`;
+ /// `held`, a `String` of SNBT for a list of 3 numbers; `data`, a
+ /// `String` of SNBT for a list of synced data slots, each a compound with a `name` string, an
