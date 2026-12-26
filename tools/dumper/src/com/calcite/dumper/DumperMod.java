@@ -13,16 +13,22 @@ import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Unit;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityAttachment;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
-import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.MoverType;
+import net.minecraft.world.entity.PathfinderMob;
+import net.minecraft.world.entity.ai.goal.FloatGoal;
+import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
 import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
@@ -127,7 +133,7 @@ public class DumperMod {
                             eo.put("codec", componentCodec(component));
                         } else if (e.getValue() instanceof EntityType<?> type) {
                             exportEntityType(type, eo);
-                            if (ModRuntime.NATIVE && type.getCategory() == MobCategory.MISC && type.canSummon()) {
+                            if (ModRuntime.NATIVE && type.canSummon()) {
                                 exportMotion(event.getServer().overworld(), type, eo);
                             }
                         }
@@ -264,11 +270,24 @@ public class DumperMod {
     // time so a mod's registry name and optional tags play no role in physics.
     private static void exportMotion(ServerLevel level, EntityType<?> type, Map<String, Object> entry) {
         try {
-            if (type.create(level, EntitySpawnReason.LOAD) instanceof AbstractBoat boat && !boat.noPhysics) {
+            var entity = type.create(level, EntitySpawnReason.LOAD);
+            if (entity == null || entity.noPhysics) return;
+            boolean noGravity = entity.isNoGravity();
+            if (entity instanceof AbstractBoat) {
                 entry.put("boat_motion", true);
-                entry.put("no_gravity", boat.isNoGravity());
+            } else if (entity instanceof PathfinderMob mob
+                    && mob.getNavigation() instanceof GroundPathNavigation
+                    && mob.getClass().getMethod("move", MoverType.class, Vec3.class).getDeclaringClass() == Entity.class
+                    && mob.getClass().getMethod("travel", Vec3.class).getDeclaringClass() == LivingEntity.class) {
+                boolean floats = mob.getGoalSelector().getAvailableGoals().stream()
+                        .anyMatch(goal -> goal.getGoal().getClass() == FloatGoal.class);
+                entry.put("ground_motion", true);
+                entry.put("float_goal", floats);
+            } else {
+                return;
             }
-        } catch (RuntimeException exception) {
+            entry.put("no_gravity", noGravity);
+        } catch (NoSuchMethodException | RuntimeException exception) {
             System.getLogger(DumperMod.class.getName()).log(System.Logger.Level.WARNING,
                     "Could not inspect motion for " + entry.get("id"), exception);
         }

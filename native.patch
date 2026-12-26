@@ -845,7 +845,7 @@
              let PluginDef.Entity(def) = e.def else return none
              let template = if let (id, _) = def.template { some(id) } else { none }
 -            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval, callbacks: def.callbacks, template: template, display: def.display != none, deltas: def.sync_velocity, no_gravity: def.no_gravity, no_physics: def.no_physics, held: def.held, saved: def.saved, solo_rider: def.solo_rider, attached: def.attached, pickable: def.pickable, ignore_rider_moves: def.ignore_rider_moves }
-+            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval, callbacks: def.callbacks, template: template, display: def.display != none, deltas: def.sync_velocity, no_gravity: def.no_gravity, no_physics: def.no_physics, boat_motion: def.boat_motion, held: def.held, saved: def.saved, solo_rider: def.solo_rider, attached: def.attached, pickable: def.pickable, ignore_rider_moves: def.ignore_rider_moves }
++            let facts = CustomFacts { width: def.width, height: def.height, eyes: def.eye_height, fire_immune: def.fire_immune, summonable: def.summonable, range: def.tracking_range, interval: def.update_interval, callbacks: def.callbacks, template: template, display: def.display != none, deltas: def.sync_velocity, no_gravity: def.no_gravity, no_physics: def.no_physics, boat_motion: def.boat_motion, ground_motion: def.ground_motion, float_goal: def.float_goal, held: def.held, saved: def.saved, solo_rider: def.solo_rider, attached: def.attached, pickable: def.pickable, ignore_rider_moves: def.ignore_rider_moves }
              return some((i32.wrap(e.id), e.name.copy(), facts))
          }
          return none
@@ -1312,15 +1312,17 @@
  import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, bool_or, int_or}
  import world.collision.{CollisionBlocks}
  import world.damage.{DamageTypes}
-@@ -42,6 +43,7 @@
+@@ -42,6 +43,9 @@
      pub deltas: bool = true
      pub no_gravity: bool = false
      pub no_physics: bool = false
 +    pub boat_motion: bool = false
++    pub ground_motion: bool = false
++    pub float_goal: bool = false
      pub held: (f64, f64, f64) = (0.0, 0.0, 0.0)
      /// Whether it's saved with its chunk, `shouldBeSaved`, and whether one player alone on it takes it
      /// along as they leave, `hasExactlyOnePlayerPassenger` (CAL-2676).
-@@ -66,6 +68,7 @@
+@@ -66,6 +70,7 @@
      /// Its type's name.
      pub name: String
      pub facts: CustomFacts
@@ -1328,7 +1330,7 @@
      pub last_hurt: f32 = 0.0f32
      /// What it was saved with that isn't among `BODY_KEYS`, in the order it was read.
      pub kept: List<(String, Tag)> = List<(String, Tag)>()
-@@ -148,6 +151,10 @@
+@@ -148,6 +153,10 @@
      pub fn new(kind: i32, name: own String, facts: CustomFacts, id: i32, seed: i64) -> CustomEntity {
          var body = Body.made(id, seed, 0.0, 0.0, 0.0, facts.width, facts.height, facts.eyes, 0.0)
          body.no_physics = true
@@ -1341,35 +1343,91 @@
              body.no_gravity = true
 --- a/src/world/entities.calx
 +++ b/src/world/entities.calx
+@@ -66,7 +66,7 @@
+ import world.tnt.{PrimedTnt, TntSnap}
+ import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION, ShotAim}
+ import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
+-import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, TNT_STATE, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
++import world.entity_data.{mob_data, AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, TNT_STATE, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
+ import plugin.abi_v1.{LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_MOVER_PISTON, LIVE_MOVER_SHULKER_BOX, LiveEntity}
+ import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
+ import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
+@@ -86,13 +86,13 @@
+ import world.entity_classes.{entity_class_place, entity_type_index}
+ import world.leash.{Held, Holding, Leash, lead_stack, leash_area}
+ import world.goals.{GoalTable, KIN_CUBS, KIN_PARENT, KIN_PARTNER, Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
+-import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways, inside_blocks}
++import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways, inside_blocks, risen}
+ import world.item_entity.{ItemEntity}
+ import world.item_tracker.{Sent, Tracker as ItemTracker}
+ import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, DragonStrike, Fanged, Fell, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
+ import world.hopper.{container_block}
+ import world.menu.{Mount, count_of, same_components, same_held_components, same_stack, with_count}
+-import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read}
++import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read, floatable_depth}
+ import world.raids.{RaidView, raid_at}
+ import world.gossip.{Gossips}
+ import world.mob.{ALLAY, COW, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOGLIN, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name, Passer, Sought}
 @@ -22386,7 +22386,7 @@
              Entity.Bolt(p) => self.tick_bolt(i, p, f, t, blocks, min_y, fast_lava, mut sounds),
              Entity.Omen(p) => self.tick_omen(i, p, f, t, blocks, min_y, fast_lava, mut sounds),
              Entity.Prop(p) => self.tick_prop(i, p, ticks, sounds),
 -            Entity.Custom(c) => self.tick_custom(i, c, blocks, ticks, sounds),
-+            Entity.Custom(c) => self.tick_custom(c, f, m, t, blocks, ticks, min_y, fast_lava, mut sounds),
++            Entity.Custom(c) => self.tick_custom(c, f, m, t, lf, blocks, ticks, min_y, fast_lava, mut sounds),
          }
      }
 
-@@ -22438,9 +22438,8 @@
+@@ -22438,9 +22438,37 @@
          self.heard = sounds.len()
      }
 
 -    // A custom entity's tick, which only counts, as a marker's (CAL-1592), then its plugin's
 -    // `tick` where it handles that, which the network calls as the turn ends (CAL-2160).
 -    fn tick_custom<B: Gateways>(mut self, i: usize, c: own CustomEntity, blocks: B, ticks: bool, sounds: List<EntitySound>) {
++    // Use LivingEntity's travel with no steering input. Keep the mod's saved
++    // data and network type on the custom entity, including unknown attributes.
++    fn ground_motion<B: CollisionBlocks>(mut self, it: mut CustomEntity, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
++        var attrs = Attributes()
++        for (key, value) in it.kept {
++            if key == "NoAI" and (value.number_bool() ?? false) { return }
++            if key == "attributes" { attrs.apply(value) }
++        }
++        var living = Living {
++            body: it.body.copy(), kind: u32.wrap(it.kind), attributes: attrs, data: mob_data(),
++            small_fall: String("entity.generic.small_fall"), big_fall: String("entity.generic.big_fall"), swim: String("entity.generic.swim"),
++        }
++        living.body.no_physics = false
++        living.body.alive = true
++        living.fire_immune = it.fire_immune()
++        living.refresh_body(lf)
++        _ = living.entity_tick_on(f, t, blocks, fast_lava, mut sounds)
++        living.entity_tick_end()
++        if it.facts.float_goal and (living.body.in_lava() or floatable_depth(f, living.body) > living.jump_threshold()) {
++            living.jumping = living.body.random.next_float() < 0.8f32
++        }
++        _ = living.ai_step(lf, f, m, t, blocks, fast_lava, true, mut sounds)
++        let moves = living.body.final_moves()
++        _ = living.body.fall_check(risen(moves))
++        self.post_splashes(mut living.body, sounds.len())
++        living.body.no_physics = true
++        it.body = living.body
++    }
++
 +    // The network calls plugin callbacks as the turn ends (CAL-2160).
-+    fn tick_custom<B: CollisionBlocks + Gateways>(mut self, c: own CustomEntity, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, ticks: bool, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
++    fn tick_custom<B: CollisionBlocks + Gateways>(mut self, c: own CustomEntity, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, blocks: B, ticks: bool, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
          var it = c
          if ticks {
              it.tick()
-@@ -22449,15 +22448,23 @@
+@@ -22449,15 +22477,25 @@
              } else if it.body.portal_cooldown > 0 {
                  it.body.portal_cooldown -= 1
              }
-+            let drifts = it.facts.boat_motion and not it.ghost and it.facts.callbacks & ENTITY_PHYSICS == 0
-+            if drifts and not it.body.removed and it.body.vehicle == none and it.body.passengers.is_empty() {
++            let moves = (it.facts.boat_motion or it.facts.ground_motion) and not it.ghost and it.facts.callbacks & ENTITY_PHYSICS == 0
++            if moves and not it.body.removed and it.body.vehicle == none and it.body.passengers.is_empty() {
 +                if it.body.y < f64(min_y - 64) {
 +                    it.body.removed = true
++                } else if it.facts.ground_motion {
++                    self.ground_motion(mut it, lf, f, m, t, blocks, fast_lava, mut sounds)
 +                } else {
 +                    it.body = it.boat_motion.drift(f, m, t, blocks, it.body.copy(), it.name, fast_lava, mut sounds)
 +                }
@@ -1390,47 +1448,55 @@
 
 --- a/src/plugin/registries.calx
 +++ b/src/plugin/registries.calx
-@@ -262,6 +262,7 @@
+@@ -262,6 +262,9 @@
      pub sync_velocity: bool = true
      pub no_gravity: bool = false
      pub no_physics: bool = false
 +    pub boat_motion: bool = false
++    pub ground_motion: bool = false
++    pub float_goal: bool = false
      pub held: (f64, f64, f64) = (0.0, 0.0, 0.0)
      pub saved: bool = true
      pub solo_rider: bool = true
-@@ -2212,7 +2213,7 @@
+@@ -2212,7 +2215,7 @@
 
  /// The keys `read_def` reads in an entity type's definition, which the SDK's `@entity` takes as
  /// fields, checked against both as `ITEM_KEYS` is.
 -pub const ENTITY_KEYS: [str; 22] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display"]
-+pub const ENTITY_KEYS: [str; 23] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "boat_motion", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display"]
++pub const ENTITY_KEYS: [str; 25] = ["template", "width", "height", "eye_height", "category", "tracking_range", "update_interval", "fire_immune", "summonable", "sync_velocity", "no_gravity", "no_physics", "boat_motion", "ground_motion", "float_goal", "held", "saved", "solo_rider", "attached", "pickable", "ignore_rider_moves", "pick_item", "data", "callbacks", "display"]
 
  /// The names an entity type's `callbacks` takes, each the bit of its place. The SDK's `@entity`
  /// checks `callbacks` against the same list, as test.plugin_sdk_content checks.
-@@ -2385,6 +2386,7 @@
+@@ -2385,6 +2388,11 @@
          en.sync_velocity = try bool_or(m, "sync_velocity", en.sync_velocity)
          en.no_gravity = try bool_or(m, "no_gravity", en.no_gravity)
          en.no_physics = try bool_or(m, "no_physics", en.no_physics)
 +        en.boat_motion = try bool_or(m, "boat_motion", false)
++        en.ground_motion = try bool_or(m, "ground_motion", false)
++        en.float_goal = try bool_or(m, "float_goal", false)
++        if en.float_goal and not en.ground_motion { fail "float_goal requires ground_motion" }
++        if en.ground_motion and en.boat_motion { fail "choose one entity motion type" }
          en.held = try read_held(m)
          en.saved = try bool_or(m, "saved", en.saved)
          en.solo_rider = try bool_or(m, "solo_rider", en.solo_rider)
 --- a/plugins/sdk/attrs.calx
 +++ b/plugins/sdk/attrs.calx
-@@ -2408,6 +2408,7 @@
+@@ -2408,6 +2408,9 @@
          ("sync_velocity", "bool", ""),
          ("no_gravity", "bool", ""),
          ("no_physics", "bool", ""),
 +        ("boat_motion", "bool", ""),
++        ("ground_motion", "bool", ""),
++        ("float_goal", "bool", ""),
          ("held", "String", "list of numbers"),
          ("saved", "bool", ""),
          ("solo_rider", "bool", ""),
-@@ -3361,7 +3362,7 @@
+@@ -3361,7 +3364,7 @@
  /// `eye_height`, `f32`s, the first two finite literals of 0 or more; `category`, a `String`;
  /// `tracking_range`, an `i32` literal of at least 0, and
  /// `update_interval`, one of at least 1; `fire_immune`, `summonable`, `sync_velocity`, `no_gravity`,
 -/// `no_physics`, `saved`, `solo_rider`, `attached`, `pickable` and `ignore_rider_moves`, `bool`s;
-+/// `no_physics`, `boat_motion`, `saved`, `solo_rider`, `attached`, `pickable` and `ignore_rider_moves`, `bool`s;
++/// `no_physics`, `boat_motion`, `ground_motion`, `float_goal`, `saved`, `solo_rider`, `attached`, `pickable` and `ignore_rider_moves`, `bool`s;
  /// `pick_item`, a `String`;
  /// `held`, a `String` of SNBT for a list of 3 numbers; `data`, a
  /// `String` of SNBT for a list of synced data slots, each a compound with a `name` string, an

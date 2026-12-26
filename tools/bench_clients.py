@@ -11,6 +11,7 @@ from pathlib import Path
 import signal
 import struct
 import sys
+import time
 import uuid
 import zlib
 
@@ -30,6 +31,11 @@ VIEW_OFFSETS = {
     for z in range(-VIEW_DISTANCE - 1, VIEW_DISTANCE + 2)
     if max(0, abs(x) - 2) ** 2 + max(0, abs(z) - 2) ** 2 < VIEW_DISTANCE ** 2
 }
+
+
+def view_signature(offsets: set[tuple[int, int]]) -> str:
+    digest = hashlib.sha256(json.dumps(sorted(offsets)).encode()).hexdigest()[:16]
+    return f"{len(offsets)}:{digest}"
 
 
 def string(value: str) -> bytes:
@@ -133,6 +139,8 @@ class Client:
         self.sequence = 0
         self.writer: asyncio.StreamWriter
         self.reader: asyncio.StreamReader
+        self.buffer = b""
+        self.offset = 0
 
     def send(self, packet: int, body: bytes = b"") -> None:
         payload = varint(packet) + body
@@ -144,16 +152,34 @@ class Client:
         self.writer.write(varint(len(payload)) + payload)
 
     async def receive(self) -> tuple[int, BytesIO]:
-        await self.writer.drain()
+        # A sprint can deliver thousands of small packets per socket read.
+        # Only wait on the transport when the buffered frame is incomplete.
+        start = self.offset
         size = 0
         for shift in (0, 7, 14):
-            byte = (await self.reader.readexactly(1))[0]
+            if start == len(self.buffer):
+                await self.writer.drain()
+                async with asyncio.timeout(45):
+                    self.buffer = await self.reader.read(65536)
+                if not self.buffer:
+                    raise EOFError("connection closed before frame header")
+                start = 0
+            byte = self.buffer[start]
+            start += 1
             size |= (byte & 127) << shift
             if byte < 128:
                 break
         else:
             raise ValueError("invalid frame length")
-        stream = BytesIO(await self.reader.readexactly(size))
+        end = start + size
+        if end > len(self.buffer):
+            async with asyncio.timeout(45):
+                rest = await self.reader.readexactly(end - len(self.buffer))
+            stream = BytesIO(self.buffer[start:] + rest)
+            self.offset = len(self.buffer)
+        else:
+            stream = BytesIO(self.buffer[start:end])
+            self.offset = end
         if self.threshold >= 0:
             expected = number(stream)
             if expected:
@@ -248,9 +274,15 @@ class Client:
         joined = loaded = placed = False
         pending = []
         batch = None
+        received = 0
         while True:
-            async with asyncio.timeout(45):
-                packet, body = await self.receive()
+            # Buffered reads can complete synchronously for an entire sprint.
+            # Let the 20 Hz input task and activity snapshots run between batches.
+            if received == 128:
+                await asyncio.sleep(0)
+                received = 0
+            packet, body = await self.receive()
+            received += 1
             if packet == 51:  # login
                 joined = True
             elif packet == 74:  # player_position
@@ -324,7 +356,7 @@ class Client:
             finally:
                 self.writer.close()
         except TimeoutError:
-            raise RuntimeError(f"{self.name}: timed out in play") from None
+            raise RuntimeError(f"{self.name}: timed out receiving a packet") from None
         except Exception as error:
             raise RuntimeError(f"{self.name}: {error}") from error
 
@@ -345,11 +377,10 @@ async def benchmark(args: argparse.Namespace, stats: Activity) -> None:
         for client in clients:
             cx, cz = int(client.position[0] // 16), int(client.position[2] // 16)
             layout = {(x - cx, z - cz) for x, z in client.chunks}
-            tracked = sorted(layout & VIEW_OFFSETS)
-            digest = hashlib.sha256(json.dumps(tracked).encode()).hexdigest()[:16]
+            tracked = layout & VIEW_OFFSETS
             shapes = views.setdefault(f"{cx},{cz}", Counter())
-            shapes[f"{len(tracked)}:{digest}:{len(layout) - len(tracked)}"] += 1
-        print("ACTIVITY", json.dumps(dict(counters=asdict(stats), views=views)), flush=True)
+            shapes[f"{view_signature(tracked)}:{len(layout) - len(tracked)}"] += 1
+        print("ACTIVITY", json.dumps(dict(counters=asdict(stats), views=views, time=time.monotonic())), flush=True)
 
     loop.add_signal_handler(signal.SIGUSR1, report_activity)
     async with asyncio.TaskGroup() as group:

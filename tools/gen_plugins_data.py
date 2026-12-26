@@ -249,9 +249,12 @@ def content_definitions(dump, runtime):
             "saved": ("byte", entity["saved"]),
             "held": ("list_double", entity["held"]),
         }
-        if entity.get("boat_motion"):
-            definition["boat_motion"] = ("byte", True)
-            definition["no_gravity"] = ("byte", entity["no_gravity"])
+        for motion in ("boat_motion", "ground_motion"):
+            if entity.get(motion):
+                definition[motion] = ("byte", True)
+                definition["no_gravity"] = ("byte", entity["no_gravity"])
+        if entity.get("float_goal"):
+            definition["float_goal"] = ("byte", True)
         by_namespace[ns].append(("entity_type", name, encode_tag(comp(definition))))
     return by_namespace
 

@@ -20,10 +20,15 @@ import time
 
 import psutil
 
-from bench_clients import VIEW_DISTANCE
+from bench_clients import VIEW_DISTANCE, VIEW_OFFSETS, view_signature
 from run import ARGS, native_jvm
 
 CLIENT = Path(__file__).with_name("bench_clients.py")
+FULL_VIEW = view_signature(VIEW_OFFSETS)
+NATIVE_THREADS = {
+    "Saver", "Chunk saver", "Save writer", "Chunk worker", "Worldgen", "Worldgen main",
+    "Chunk IO", "Entity IO", "Codec", "Anti-xray rays", "Light", "Light shard",
+}
 SPRINT = r"Sprint completed with (\d+) ticks per second, or ([\d.]+) ms per tick"
 PERCENTILES = r"P50: ([\d.]+)ms P95: ([\d.]+)ms P99: ([\d.]+)ms\. Sample: 100"
 WORKER = "CalxForge worker stopped with 0 ticks and 0 loaded chunks"
@@ -128,8 +133,10 @@ def prepare(args, root, native, port):
         cache = root / "cache"
         cache.mkdir()
         stage(args.dist / "cache", cache, ["vanilla-26.4.1.data"])
-        (root / "calcite.properties").write_text(
-            "auto-update=off\nheartbeat=false\nprofile-upload=false\npending-connections-per-address=0\n")
+        settings = "auto-update=off\nheartbeat=false\nprofile-upload=false\npending-connections-per-address=0\n"
+        if args.rescue_interval_ticks is not None:
+            settings += f"rescue-interval-ticks={args.rescue_interval_ticks}\n"
+        (root / "calcite.properties").write_text(settings)
         stage(args.dist / "neoforge", jvm, ["eula.txt", "libraries", "mods", "server.properties"])
         command = [sys.executable, "run.py"]
     else:
@@ -153,14 +160,21 @@ def prepare(args, root, native, port):
     return command
 
 
+def group_x(group):
+    return 256 * group - 4.5
+
+
 class Console:
-    def __init__(self, process):
+    def __init__(self, process, args):
         self.process = process
         self.tail = deque(maxlen=12)
         self.worker_stopped = False
         self.clients = []
         self.client_groups = []
         self.initial_views = {}
+        self.expected_centers = Counter(
+            f"{math.floor(group_x(index % args.groups) / 16)},-1" for index in range(args.players)
+        )
         self.platforms_ready = False
 
     async def activity(self):
@@ -168,6 +182,7 @@ class Console:
             group.send_signal(signal.SIGUSR1)
         counters = Counter()
         views = {}
+        inputs = []
         async with asyncio.timeout(10):
             for group in self.client_groups:
                 line = await group.stdout.readline()
@@ -175,9 +190,32 @@ class Console:
                     raise RuntimeError(f"Missing client activity: {line[:256]!r}")
                 report = json.loads(line.removeprefix(b"ACTIVITY "))
                 counters.update(report["counters"])
+                stats = report["counters"]
+                inputs.append((report["time"], stats["movements"] // stats["players"]))
                 for center, shapes in report["views"].items():
                     views.setdefault(center, Counter()).update(shapes)
-        return dict(counters=counters, views=views)
+        return dict(counters=counters, views=views, inputs=inputs)
+
+    def complete_views(self, views):
+        centers = Counter()
+        for center, shapes in views.items():
+            for shape, count in shapes.items():
+                # Extra chunks from spawn are reported separately and cannot fill a hole.
+                if shape.rpartition(":")[0] != FULL_VIEW:
+                    return False
+                centers[center] += count
+        return centers == self.expected_centers
+
+    async def wait_for_views(self):
+        deadline = time.monotonic() + 120
+        while True:
+            sample = await self.activity()
+            if self.complete_views(sample["views"]):
+                self.initial_views = sample["views"]
+                return sample
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Expected {FULL_VIEW} at {self.expected_centers}, got {sample['views']}")
+            await asyncio.sleep(0.25)
 
     def send(self, command):
         self.process.stdin.write((command + "\n").encode())
@@ -313,11 +351,11 @@ async def setup(console, args, native):
     await console.expect("spawn_mobs .*false")
     y = 220 if args.factory else -60
     if args.groups == 1:
-        console.send(f"tp @a -4.5 {y} -4.5")
+        console.send(f"tp @a {group_x(0)} {y} -4.5")
         await console.expect("Teleported ", 120)
     else:
         for index in range(args.players):
-            x = 256 * (index % args.groups) - 4.5
+            x = group_x(index % args.groups)
             console.send(f"tp Bench{index + 1:03d} {x} {y} -4.5")
             await console.expect("Teleported ", 120)
     console.send("forceload add 0 0 31 31")
@@ -346,8 +384,11 @@ async def setup(console, args, native):
     await console.expect("circuit_on")
     if args.use_item:
         console.send("experience add @a 100 points")
-        console.send(f"give @a {args.use_item}")
-        await console.expect(r"Gave 1 \[")
+        console.send(f"item replace entity @a weapon.mainhand with {args.use_item}")
+        console.send(f'execute if entity @a[nbt={{SelectedItem:{{id:"{args.use_item}"}}}}]')
+        held = await console.expect(r"Test passed\. Count: (\d+)|Test failed")
+        if int(held[1] or 0) != args.players:
+            raise RuntimeError(f"Expected all {args.players} players to hold {args.use_item}")
     if args.factory:
         console.send("tick freeze")
         await console.expect("The game is frozen")
@@ -387,8 +428,11 @@ def server_threads(processes):
                     label = name.read_text().strip()
                 except FileNotFoundError:
                     continue
-                if label in {"Saver", "Chunk saver", "Save writer"}:
-                    threads.setdefault(label.lower().replace(" ", "_"), []).append(name.with_name("schedstat"))
+                if label.startswith("worker "):
+                    threads.setdefault("tick_work", []).append(name.with_name("schedstat"))
+                elif label in NATIVE_THREADS:
+                    key = label.lower().replace(" ", "_").replace("-", "_")
+                    threads.setdefault(key, []).append(name.with_name("schedstat"))
         elif kind == "jvm":
             role = "main" if process == processes[0] else "worker"
             for name in task.glob("*/comm"):
@@ -473,12 +517,24 @@ async def measured_interval(console, server):
     with resources(server, console.clients) as sample:
         yield sample
     after = await console.activity()
+    # Compare each sender with its own clock. Short flushes can straddle a
+    # single input tick. Longer phases must sustain the requested 20 Hz.
+    sample["client_inputs"] = []
+    for group, (start, end) in enumerate(zip(before["inputs"], after["inputs"], strict=True)):
+        start_time, start_ticks = start
+        end_time, end_ticks = end
+        elapsed = end_time - start_time
+        ticks = end_ticks - start_ticks
+        if abs(ticks - 20 * elapsed) > 2 + elapsed:
+            raise RuntimeError(f"Client process {group} sent {ticks} input ticks in {elapsed:.3f}s")
+        sample["client_inputs"].append(dict(ticks=ticks, elapsed_s=elapsed))
     for key in ("chunks", "forgotten", "resends", "movements", "swings", "uses"):
         sample[f"client_{key}"] = after["counters"][key] - before["counters"][key]
-    if before["views"] != console.initial_views:
-        sample["views_start"] = before["views"]
-    if after["views"] != console.initial_views:
-        sample["views_end"] = after["views"]
+    for endpoint, views in (("start", before["views"]), ("end", after["views"])):
+        if views != console.initial_views:
+            if not console.complete_views(views):
+                raise RuntimeError(f"Incomplete player views at interval {endpoint}: {views}")
+            sample[f"views_{endpoint}"] = views
 
 
 async def read_progress(console, args, native, *, sample_meters=False):
@@ -638,6 +694,13 @@ async def measure(console, args, native):
     result = dict(sprints=samples, realtime=realtime)
     if meters:
         result["live_meters"] = meters
+    if args.steady_control:
+        # Leave the same production cycle and the normal scheduler running.
+        await asyncio.sleep(30)
+        steady, meters = await live_window(console, args, native, server)
+        result["steady"] = steady
+        if meters:
+            result["steady_meters"] = meters
     if args.flush_control:
         # Keep the same machines and players. Charge the flush separately so
         # the two live windows show how much background work persists.
@@ -662,9 +725,9 @@ async def measure(console, args, native):
             await check_machine(console, args)
         result["verified_batches"] = args.sprints + 2
     if args.use_item:
-        # Check the observable effect of alternating use on an XP storage item.
+        # Allow a full four-second sneak/use cycle after verifying output.
         points = []
-        for _ in range(6):
+        for _ in range(11):
             console.send("data get entity Bench001 XpTotal")
             value = await console.expect(r"Bench001 has the following entity data: (\d+)")
             points.append(int(value[1]))
@@ -685,7 +748,7 @@ async def trial(args, native):
             port = sock.getsockname()[1]
             command = prepare(args, root, native, port)
         async with launch(command, root) as server:
-            console = Console(server)
+            console = Console(server, args)
             try:
                 await console.expect(r'Done \(.*\)! For help', 240)
                 clients = [sys.executable, str(CLIENT.resolve()), "--port", str(port), "--swing",
@@ -713,8 +776,7 @@ async def trial(args, native):
                     console.client_groups = groups
                     login = await console.activity()
                     await setup(console, args, native)
-                    warm = await console.activity()
-                    console.initial_views = warm["views"]
+                    warm = await console.wait_for_views()
                     result = await measure(console, args, native)
                     result["login_activity"] = login["counters"]
                     result["setup_activity"] = warm["counters"] - login["counters"]
@@ -759,16 +821,23 @@ async def main():
     parser.add_argument("--factory", type=Path, metavar="PATH",
                         help="normal-world JSON: chains (1–16), setup (relative setblock/fill commands), "
                              "output (relative container position), expect (final block predicate)")
-    parser.add_argument("--flush-control", action="store_true",
-                        help="with --factory, repeat the live window after a measured save-all flush")
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument("--flush-control", action="store_true",
+                         help="with --factory, repeat the live window after a measured save-all flush")
+    control.add_argument("--steady-control", action="store_true",
+                         help="with --factory, repeat the live window after 30 more seconds at 20 TPS")
+    parser.add_argument("--rescue-interval-ticks", type=int,
+                        help="Calcite crash recovery journal interval, 1–1200 ticks (server default 5)")
     parser.add_argument("--machine", help="block with initial NBT for each sprint")
     parser.add_argument("--feeder", help="hopper with its input inventory")
     parser.add_argument("--expect-machine", help="block predicate matching the completed output")
     parser.add_argument("--meter", help="numeric block data path measuring work during live ticks")
     parser.add_argument("--per-tick", type=int, help="expected signed change of that value per tick")
     args = parser.parse_args()
-    if args.flush_control and not args.factory:
-        parser.error("--flush-control requires --factory")
+    if (args.flush_control or args.steady_control) and not args.factory:
+        parser.error("--flush-control and --steady-control require --factory")
+    if args.rescue_interval_ticks is not None and not 1 <= args.rescue_interval_ticks <= 1200:
+        parser.error("--rescue-interval-ticks must be between 1 and 1200")
     if args.players is None:
         args.players = 32 if args.factory else 16
     if not 1 <= args.client_processes <= args.players:
@@ -817,7 +886,11 @@ async def main():
     for name, trials in results.items():
         samples = [sample for trial in trials for sample in trial["sprints"]]
         medians[name] = {}
-        phases = ["realtime", "flush", "after_flush"] if args.flush_control else ["realtime"]
+        phases = ["realtime"]
+        if args.flush_control:
+            phases.extend(["flush", "after_flush"])
+        if args.steady_control:
+            phases.append("steady")
         medians[name]["sprints"] = sample_medians(samples)
         for phase in phases:
             rows = [trial[phase] for trial in trials]

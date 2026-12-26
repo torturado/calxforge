@@ -37,6 +37,7 @@ The build starts a temporary NeoForge server to export registries, tags, recipes
 - The [event bridge](runtime.patch) runs original login, logout, command, chat and item handlers. Calcite sends a player snapshot and applies validated results. [Block interactions](native.patch) involving modded items or blocks also run NeoForge's right-click and first-use hooks. A partial veto stops the entire click.
 - For a mod tool used on a plain vanilla block, Calcite supplies a 9×9×9 view centered on the hit. The [worker](tools/dumper/src/com/calcite/dumper/InteractionRegion.java) runs the item's original `useOn` and stages up to 64 simple vanilla cubes in air. Calcite checks the full batch for build permissions, obstructions and world bounds before applying block and inventory changes. A registered Calcite block-place listener prevents these batches.
 - A mod item can also create one persistent custom entity inside that view. The worker runs the original join event and `onAddedToLevel` callback. Calcite validates the saved type, UUID, position, loaded chunk and permissions, then registers the entity and sends it to nearby clients. The worker derives local difficulty from Calcite's difficulty, clock, chunk inhabited times and the moon brightness at the center of the view. A batch that combines a spawn with block changes or includes passengers is rejected.
+- For summonable `PathfinderMob` types with ground navigation, the exporter checks for inherited `Entity.move` and `LivingEntity.travel`. Calcite runs its native movement and collision code for these mobs when unmounted, including saved gravity attributes and the standard `FloatGoal` when present. `NoAI` disables this motion. Navigation decisions, mod-specific goals and damage processing for these entities remain outside this path.
 - Calcite schedules server and level events and batches [mod block entity tickers](tools/machines.calx) by dimension. The worker exposes the scheduled machines to one another, including sided capabilities, adjacent states, vertical clearance and redstone power. A native hopper can offer one item or pull one from the machine above into an empty slot. Calcite validates the reply and saves machine and client data with the chunk.
 - The worker keeps block entities alive between ticks. Calcite sends a revision with current inputs, neighbors and power. Each batch runs the level's Pre and Post events around the mod tickers, including empty batches for ticking levels without machines. Server events bracket the active levels.
 - The worker returns full save data on first load, a block state change, a hopper transfer or a recovery journal checkpoint. Other ticks can update the client independently. Reads, menus, saves, unload and shutdown request outstanding data in pages of up to 1 MiB. Calcite defers saves and unloads when a live revision is unavailable. A missing reference can be rebuilt from a current checkpoint.
@@ -55,7 +56,9 @@ We tested the extended Uton pack below over offline loopback with an unmodified 
 
 The client also rendered a summoned baby creeper from Mekanism Additions. The exporter read 11 custom entity types from the pack. Calcite accepted summons for the ten summonable types and rejected the remaining type.
 
-With the game frozen, a protocol client used a Mekanism Additions baby creeper egg on stone in survival. Stock NeoForge and Calcite each sent entity type 166 at (4.5, −59, 4.5) and reduced the stack from three to two. The spawn reason, health, fuse and explosion radius matched. On Calcite, a chest occupying the spawn position caused a rejection. Peaceful difficulty also left all three eggs intact. Switching back to normal allowed the next click. After a save and restart the client received the same UUID and two eggs. In creative, a baby skeleton egg on grass kept its count of three on both servers. Two clients on Calcite received the same new entity UUID before the next game tick. These checks cover initialization and persistence. The custom mobs retain their saved fields and use Calcite's default stationary behavior.
+With the game frozen, a protocol client used a Mekanism Additions baby creeper egg on stone in survival. Stock NeoForge and Calcite each sent entity type 166 at (4.5, −59, 4.5) and reduced the stack from three to two. The spawn reason, health, fuse and explosion radius matched. On Calcite, a chest occupying the spawn position caused a rejection. Peaceful difficulty also left all three eggs intact. Switching back to normal allowed the next click. After a save and restart the client received the same UUID and two eggs. In creative, a baby skeleton egg on grass kept its count of three on both servers. Two clients on Calcite received the same new entity UUID before the next game tick.
+
+We compared nine invulnerable entities on a flat world at ticks 4, 12 and 23. Gravity, a wall, a chunk boundary, `NoAI`, `NoGravity`, a gravity attribute of 0.04, water and an empty boat were covered. Position, velocity, fall distance and ground contact agreed exactly in 25 of the 27 observations. The baby creeper rose in water on both servers. Its vertical position differed by 0.063 blocks at tick 12 and 0.018 at tick 23. The baby skeleton sank on both servers. All nine UUIDs and positions survived a native save and restart.
 
 For summonable miscellaneous entities, the export server inspects a detached instance to identify subclasses of `AbstractBoat` with physics enabled. Calcite uses its own boat movement for empty, unmounted boats. We compared two SecurityCraft boat types against stock NeoForge on a flat world. At ticks 4 and 24, position, velocity, fall distance and ground contact matched in four cases covering free fall across a chunk boundary, a wall, water and `NoGravity`. All four UUIDs and tags survived a restart. Steering, custom vehicle logic and passenger behavior are outside this check.
 
@@ -94,13 +97,15 @@ taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py --dist /path/to/extended/dist
   --expect-machine 'mekanism:enrichment_chamber[active=false]{energy_container:{stored:91000L},items:[{container:1b,stored:{type:{id:"mekanism:dust_iron"},amount:18L}}]}' > extended.json
 ```
 
-The [runner](tools/benchmark.py) checks mod hashes, starts fresh offline loopback servers in alternating order and waits for every [protocol client](tools/bench_clients.py) to enter play, acknowledge a teleport and receive chunks. Clients turn at 20 Hz and swing once a second. With the XP storage item they alternate sneaking and ordinary use every two seconds. The runner checks the first player's experience moves between 0 and 100.
+The [runner](tools/benchmark.py) checks mod hashes, starts fresh offline loopback servers in alternating order and waits for every [protocol client](tools/bench_clients.py) to enter play, acknowledge a teleport and receive chunks. Clients turn at 20 Hz and swing once a second. With the XP storage item they alternate sneaking and ordinary use every two seconds. The runner checks that all players hold the item in their main hand and that the first player's experience moves between 0 and 100.
+
+The clients read packets in batches and yield to the input timer every 128 packets. Each process reports its input ticks and elapsed seconds under `client_inputs`. A phase fails if a process deviates from 20 Hz by more than 5% plus two ticks for sampling boundaries. Results predating this check can include a lower input rate during sprints.
 
 Each flat world uses seed 12345, view and simulation distances of six, four forced chunks, 1,024 hoppers and 64 falling armor stands. Player groups spawn 256 blocks apart. The runner checks the stands land and redstone power changes from 15 to 0. Each process warms up for one sprint. JSON includes each measured sprint, a six-second real-time interval and the last 100 ticks' percentiles. Faster sprints receive fewer wall-clock input packets.
 
 The JSON separates client activity through readiness (`login_activity`) from setup and warm-up (`setup_activity`). The `clients` field covers the entire session. Each timed phase includes client packet deltas sampled immediately outside the resource measurements. Movements, swings and item uses count packets sent. Chunks and forgets count packets received. A resend is a chunk received while its coordinates are still held.
 
-After warm-up, `initial_views` groups clients by the chunk containing their last teleport destination. Within each group, `count:digest:outside` identifies the view and the value counts clients with that view. The runner uses Minecraft's tracking rule for view distance six, including two neighboring chunks on each axis. A complete view contains 213 chunks. The digest is the first 16 hexadecimal digits of SHA-256 over the sorted relative coordinate pairs inside the view encoded by Python's `json.dumps`. The final field counts coordinates outside that view still present in the packet history after processing forget packets. An endpoint that differs from this baseline appears in the phase as `views_start` or `views_end`.
+After warm-up, `initial_views` groups clients by the chunk containing their last teleport destination. Within each group, `count:digest:outside` identifies the view and the value counts clients with that view. The runner uses Minecraft's tracking rule for view distance six, including two neighboring chunks on each axis. It waits for the expected number of clients at each destination with all 213 in-range chunks and checks again at both ends of each phase. The digest is the first 16 hexadecimal digits of SHA-256 over the sorted relative coordinate pairs inside the view encoded by Python's `json.dumps`. The final field counts coordinates outside that view still present in the packet history after processing forget packets. An endpoint that differs from this baseline appears in the phase as `views_start` or `views_end`.
 
 The extended run adds a hopper and an enrichment chamber. The runner checks for an empty feeder, 18 iron dust and 91,000 remaining energy after each batch. During real-time play it checks for 116–124 game ticks in six seconds and an energy decrease of five units per tick within two ticks' tolerance. It finishes the live batch outside the timed interval. A native run requires the worker to report zero server ticks and zero loaded chunks at shutdown.
 
@@ -183,7 +188,7 @@ The native `tick query` counters are cumulative. The runner reports differences 
 
 The runner reports client CPU separately. It estimates `other_busy_cores` by subtracting server and client CPU seconds from host user and system time and dividing by elapsed seconds. The host can still schedule unrelated work on either CPU set.
 
-The CPU and PSS breakdown covers the JVM, Calcite game process, Calcite supervisor and remaining processes including the launcher. Each sample uses the same endpoints as the totals. When Linux exposes per-thread `schedstat`, the runner records execution time (`main_run_ns`) and time runnable in the CPU queue (`main_runqueue_ns`) for the game thread. Native runs also report the worker's server thread under `worker_*` and aggregate the `Saver`, `Chunk saver` and `Save writer` threads present at the start of each sample. Groups with missing end readings are omitted. Run queue time excludes blocking on sockets, locks and timers.
+The CPU and PSS breakdown covers the JVM, Calcite game process, Calcite supervisor and remaining processes including the launcher. Each sample uses the same endpoints as the totals. When Linux exposes per-thread `schedstat`, the runner records execution time (`main_run_ns`) and time runnable in the CPU queue (`main_runqueue_ns`) for the game thread. Native runs also report the JVM's server thread under `worker_*` and group Calcite's tick workers, chunk workers, world generation, lighting, anti-xray, codecs, chunk and entity I/O and save threads by name. Each group covers threads present at the start of the sample. Groups with missing end readings are omitted. Run queue time excludes blocking on sockets, locks and timers.
 
 After two seconds at normal speed the runner reads every chamber's progress at both ends of a six-second window. Each chamber should advance 0.6 units per tick, with one unit of rounding and two ticks of timing tolerance. The runner verifies the contents of all chests again after a final sprint outside this interval.
 
@@ -242,6 +247,57 @@ The Serial GC run with per-interval client counters used two fresh pairs. After 
 | Calcite | 19.920 | 1,505.5 | 4.215 | 7.842 | 7.530 | 0.595 | 6.175 | 25.80 | 21.95 |
 
 Median PSS fell 27.7% across the four sprints per server, while CPU rose 1.1% and MSPT rose 7.9%. Startup traffic and earlier chunk residency can affect memory during later phases. The eight-group trials consistently used more native CPU during live play.
+
+### Mixed pack with 21 server JARs
+
+Start with the extended Uton server. Add the five original JARs listed in [mods.sha256](mods.sha256) for Construction Sticks, SecurityCraft, GraveStone, JEI and MezzConfig. Rebuild with `--native`. The factory exercises the Mekanism chain and XP Tome. All 21 JARs load in both servers. The individual gameplay checks above cover the other interactions.
+
+Use the same `stress.json` and CPU assignments as the extended run. The server and four client processes run on separate cores. Set the paths to the mixed NeoForge installation and its matching build.
+
+```sh
+CALXFORGE_GC=serial taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py \
+  --dist /path/to/mixed/dist --neoforge /path/to/mixed/server \
+  --players 32 --client-processes 4 --client-cpus 12,13,14,15 --groups 8 \
+  --use-item xpbook:xp_tome --ticks 1800 --runs 2 --sprints 2 --factory stress.json --flush-control > spread21.json
+```
+
+Use `CALXFORGE_GC=default` for the default collector or `--groups 1` to place all players together. For a separate recovery control, add `--rescue-interval-ticks 20` to the eight-group Serial GC command. This writes the interval to the temporary Calcite server's configuration. At 20 TPS the time between recovery batches rises from 250 ms to one second, increasing the window of changes at risk after a crash.
+
+To measure background work during ordinary play, replace `--flush-control` with `--steady-control`. This leaves the players and machines running for 30 more seconds at 20 TPS before repeating the six-second window. Both controls require `--factory`.
+
+For the flat control, use the extended 2,000-tick command with the mixed pack paths and add `--client-processes 4 --client-cpus 12,13,14,15`. Each series below uses two paired starts in alternating order. The table shows medians of six flat sprints or four factory sprints per server, and two six-second windows per live column. The live P95 column describes the first window. The final column measures CPU after the flush.
+
+| Load | Server | Sprint CPU (s) | PSS (MiB) | MSPT | Elapsed (s) | Live CPU (s) | Live P95 (ms) | Next live CPU (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flat, eight groups, Serial | NeoForge | 6.750 | 1381.7 | 1.695 | 3.454 | 2.180 | 11.05 | — |
+| Flat, eight groups, Serial | Calcite | 4.665 | 1000.5 | 1.015 | 2.154 | 1.430 | 10.55 | — |
+| Factory, one group, Serial | NeoForge | 12.700 | 1409.1 | 1.545 | 3.386 | 4.960 | 23.10 | 5.395 |
+| Factory, one group, Serial | Calcite | 9.515 | 1287.0 | 1.865 | 3.607 | 3.285 | 14.35 | 2.495 |
+| Factory, eight groups, Serial | NeoForge | 20.615 | 2110.1 | 3.945 | 8.062 | 3.965 | 25.45 | 5.035 |
+| Factory, eight groups, Serial | Calcite | 20.255 | 1622.6 | 4.330 | 8.049 | 7.335 | 24.40 | 6.270 |
+| Factory, eight groups, default | NeoForge | 20.990 | 2063.2 | 3.820 | 7.512 | 4.310 | 29.45 | 5.675 |
+| Factory, eight groups, default | Calcite | 20.235 | 1877.4 | 4.345 | 8.077 | 8.325 | 26.00 | 6.295 |
+| Factory, eight groups, Serial, 20-tick journal | NeoForge | 19.695 | 2116.1 | 3.940 | 7.855 | 3.740 | 25.60 | 5.430 |
+| Factory, eight groups, Serial, 20-tick journal | Calcite | 18.080 | 1617.2 | 4.070 | 7.589 | 5.710 | 25.00 | 5.485 |
+
+All 12 flat sprints produced 18 dust each. All four live windows advanced 121 ticks and consumed 605 energy. Median sprint CPU fell 30.9%, PSS fell 27.6% and MSPT fell 40.1%. Faster sprints received fewer wall-clock inputs. At normal speed, median CPU fell 34.4%, PSS fell 27.7% and P50 tick time fell from 7.50 to 5.05 ms.
+
+Each of the 32 factory sprints produced 120 dust and loaded 16 requested chunks. Every native sprint made 64,800 mod ticker calls. Across the four series, each live window advanced 120 or 121 ticks. Every chamber gained 72 or 73 progress units. With players together, Calcite used 25.1% less sprint CPU and 8.7% less PSS, while sprint MSPT rose 20.7%. Stock sprint MSPT ranged from 1.37 to 3.14 on this shared host.
+
+With players spread across eight groups the default journal setting reduced sprint PSS by 23.1% with Serial GC and 9.0% with the JVM's default collector. Sprint MSPT rose 9.8% and 13.7%, respectively. Both native runs used more CPU during live play. At 20 ticks between journal batches, machine data per sprint fell from 6.03 to 2.94 MB and the native Saver thread's runtime fell from 3.68 to 2.15 seconds. The interval affects both machine serialization and journal writes.
+
+### Factory at 20 TPS after a further 30 seconds
+
+We repeated the mixed eight-group factory command with `--steady-control` in place of `--flush-control`. Serial GC used two pairs of fresh processes. The default collector used one pair (`--runs 1`). The players stayed in their groups, turning and using items throughout. Every six-second sample advanced 121 ticks, with 4,356 native mod ticker callbacks and 72 or 73 progress units in each of the 12 chambers. Both servers produced 120 dust per batch.
+
+| Collector | Server | First CPU (s) | Later CPU (s) | Later PSS (MiB) | Later P50 (ms) | Later P95 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Serial | NeoForge | 4.275 | 4.790 | 2150.6 | 15.15 | 29.85 |
+| Serial | Calcite | 6.515 | 3.650 | 1503.1 | 13.70 | 18.90 |
+| Default | NeoForge | 4.230 | 5.170 | 2103.1 | 15.20 | 18.20 |
+| Default | Calcite | 8.460 | 3.470 | 2022.2 | 13.30 | 20.20 |
+
+With Serial GC, Calcite used 52.4% more CPU in the first window. In the later window CPU was 23.8% lower, PSS 30.1% lower and P95 tick time 36.7% lower. Median sprint MSPT was 4.24 on both servers in this series. The native chunk workers, chunk savers, chunk I/O and generation coordinator together dropped from 2.156 to 0.414 CPU seconds. Machine batches occupied 264 and 265 ms of elapsed time. Some generation threads exited during sampling, leaving part of the CPU difference unattributed. These short windows measure a fixed player distribution. Exploring fresh terrain can keep the generation work active.
 
 ### Flat-world control with separate client cores
 
