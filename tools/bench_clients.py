@@ -314,7 +314,7 @@ async def benchmark(args: argparse.Namespace, stats: Activity) -> None:
         loop.add_signal_handler(sig, stop.set)
     replies = configuration_replies(args.data)
     initial = (args.data / "initial_register.bin").read_bytes()
-    clients = [Client(index + 1, stats) for index in range(stats.players)]
+    clients = [Client(args.offset + index + 1, stats) for index in range(stats.players)]
     async with asyncio.TaskGroup() as group:
         tasks = [group.create_task(client.run(args.port, replies, initial)) for client in clients]
         deadline = loop.time() + args.timeout
@@ -342,13 +342,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--players", type=int, required=True)
+    parser.add_argument("--offset", type=int, default=0, help="number of clients in preceding processes")
     parser.add_argument("--data", type=Path, required=True, help="neoforge-data directory")
     parser.add_argument("--timeout", type=int, default=120, help="startup timeout in seconds")
     parser.add_argument("--swing", action="store_true", help="punch once per second")
     parser.add_argument("--use", action="store_true", help="use the held item every two seconds")
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535 or args.players < 1 or args.timeout < 1:
-        parser.error("expected a valid port and positive players and timeout")
+    if not 1 <= args.port <= 65535 or args.players < 1 or args.timeout < 1 or args.offset < 0:
+        parser.error("expected a valid port, positive players and timeout, and a nonnegative offset")
     stats = Activity(args.players)
     try:
         asyncio.run(benchmark(args, stats))

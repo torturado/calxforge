@@ -104,12 +104,13 @@ abstract class BlockLevelMixin implements LevelAccessor {
         boolean changed = block.state() != state;
         if (changed) {
             block.entity().setBlockState(state);
+            block.blockUpdated();
             level.invalidateCapabilities(pos);
         }
         ci.setReturnValue(changed);
     }
 
-    // The response carries the complete save and state. Calcite owns chunk dirtiness and neighbors.
+    // A dirty save can wait for a checkpoint. Only client notifications request an update tag.
     @Inject(method = "blockEntityChanged", at = @At("HEAD"), cancellable = true)
     private void calxforge$dirty(BlockPos pos, CallbackInfo ci) {
         if (BlockInteraction.view((Level) (Object) this) != null) ci.cancel();

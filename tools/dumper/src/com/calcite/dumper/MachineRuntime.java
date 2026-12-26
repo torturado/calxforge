@@ -33,10 +33,13 @@ import net.neoforged.neoforge.event.EventHooks;
 import net.neoforged.neoforge.transfer.item.ItemResource;
 import net.neoforged.neoforge.transfer.transaction.Transaction;
 
-/** Server-thread only. Calcite owns the durable state, the worker owns transient mod state. */
+/** Server-thread only. Calcite holds checkpoints while the worker advances the live entities. */
 final class MachineRuntime {
     private record Location(ServerLevel level, BlockPos pos) {}
 
+    private static final int SERVER_PRE = 1;
+    private static final int SERVER_POST = 2;
+    private static final int CHECKPOINT = 4;
     private static final Map<Location, MachineRuntime> LOADED = new HashMap<>();
     private static final Map<ServerLevel, BlockInteraction.View> REGIONS = new HashMap<>();
     private static final BlockInteraction.View EMPTY = new BlockInteraction.View(
@@ -44,11 +47,10 @@ final class MachineRuntime {
 
     private final Location location;
     private final BlockEntity entity;
-    // A reference is valid only for the exact snapshot acknowledged by Calcite.
-    // Menus, unloads and failed transfers force a full frame on the next exchange.
+    // The revision tracks the live instance. Its last checkpoint can be many ticks older.
     private static long nextRevision;
     private long revision;
-    private CompoundTag client;
+    private boolean clientUpdate;
     private CompoundTag saved;
     private BlockState savedState;
     private long gameTime;
@@ -87,7 +89,7 @@ final class MachineRuntime {
         var level = location.level();
         var pos = location.pos();
         var previous = LOADED.get(location);
-        // Post-tick callbacks can change the live entity after the last reply.
+        // A full retry can carry the last checkpoint of an otherwise current machine.
         if (previous != null && !previous.entity.isRemoved() && previous.savedState == state
                 && previous.saved.equals(saved)) return previous;
         if (saved == null || !state.hasBlockEntity() || !level.isInWorldBounds(pos)
@@ -114,7 +116,7 @@ final class MachineRuntime {
         var region = REGIONS.get(location.level());
         if (region != null) {
             var block = region.blocks().get(location.pos());
-            if (block != null && block.entity() == entity) return region.at(gameTime, false);
+            if (block != null && block.entity() == entity) return region.at(region.gameTime(), false);
         }
         return BlockInteraction.View.single(location.pos(), snapshot(), gameTime);
     }
@@ -136,37 +138,30 @@ final class MachineRuntime {
         }
     }
 
+    private static void discard(Location location) {
+        try {
+            unload(location.level(), location.pos());
+        } catch (RuntimeException | Error failure) {
+            LogUtils.getLogger().warn("Failed to unload machine at {}", location, failure);
+        }
+    }
+
     private static void discard(ServerLevel level) {
-        // A callback can have mutated any connected machine. Rehydrate from Calcite on retry.
-        for (var location : List.copyOf(LOADED.keySet())) {
-            if (location.level() != level) continue;
-            try {
-                unload(level, location.pos());
-            } catch (RuntimeException | Error failure) {
-                LogUtils.getLogger().warn("Failed to unload machine at {}", location, failure);
-            }
+        // A failed callback can have mutated any connected machine in this projection.
+        var view = REGIONS.get(level);
+        if (view == null) return;
+        for (var block : List.copyOf(view.blocks().values())) {
+            if (block.entity() != null) discard(new Location(level, block.entity().getBlockPos()));
         }
         REGIONS.remove(level);
     }
 
     static void unloadAll() {
-        for (var location : List.copyOf(LOADED.keySet())) {
-            if (LOADED.containsKey(location)) discard(location.level());
-        }
+        for (var location : List.copyOf(LOADED.keySet())) discard(location);
         REGIONS.clear();
     }
 
-    static void withLevel(ServerLevel level, long time, Runnable action) {
-        var view = REGIONS.getOrDefault(level, EMPTY).at(time, true);
-        try {
-            ScopedValue.where(BlockInteraction.ACTIVE, Map.of(level, view)).run(action);
-        } catch (RuntimeException | Error failure) {
-            discard(level);
-            throw failure;
-        }
-    }
-
-    static void withServer(MinecraftServer server, long time, Runnable action) {
+    private static void withServer(MinecraftServer server, long time, Runnable action) {
         Map<Level, BlockInteraction.View> views = new HashMap<>();
         for (var level : server.getAllLevels()) {
             views.put(level, REGIONS.getOrDefault(level, EMPTY).at(time, true));
@@ -174,9 +169,15 @@ final class MachineRuntime {
         try {
             ScopedValue.where(BlockInteraction.ACTIVE, views).run(action);
         } catch (RuntimeException | Error failure) {
-            unloadAll();
+            for (var level : server.getAllLevels()) discard(level);
             throw failure;
         }
+    }
+
+    static void blockUpdated(BlockEntity entity) {
+        if (!(entity.getLevel() instanceof ServerLevel level)) return;
+        var machine = LOADED.get(new Location(level, entity.getBlockPos()));
+        if (machine != null && machine.entity == entity) machine.clientUpdate = true;
     }
 
     private static MachineRuntime current(BlockEntity entity) {
@@ -211,11 +212,59 @@ final class MachineRuntime {
 
     static CompoundTag save(BlockEntity entity) {
         var machine = current(entity);
-        var tag = entity.saveWithFullMetadata(machine.location.level().registryAccess());
-        machine.revision = 0;
-        machine.saved = tag.copy();
-        machine.savedState = entity.getBlockState();
+        var previous = machine.saved;
+        var tag = machine.checkpoint();
+        if (!tag.equals(previous)) machine.revision = 0;
         return tag;
+    }
+
+    private CompoundTag saveData() {
+        return entity.saveWithFullMetadata(location.level().registryAccess());
+    }
+
+    private CompoundTag checkpoint() {
+        var tag = saveData();
+        saved = tag.copy();
+        return tag;
+    }
+
+    private static MachineRuntime lookup(Location location, long revision) {
+        if (revision <= 0) return null;
+        var machine = LOADED.get(location);
+        if (machine == null || machine.revision != revision || machine.entity.isRemoved()) return null;
+        return machine;
+    }
+
+    static void snapshot(MinecraftServer server, FriendlyByteBuf in, FriendlyByteBuf out) {
+        var level = readLevel(server, in);
+        int count = readCount(in);
+        if (in.readableBytes() != count * (3 * Integer.BYTES + Long.BYTES)) {
+            throw new IllegalArgumentException("Invalid snapshot request length");
+        }
+        var checkpoints = new HashMap<MachineRuntime, CompoundTag>();
+        // Return a complete prefix when the next tag would cross the 1 MiB reply limit.
+        // Calcite requests the remaining positions with their original revisions.
+        out.writeInt(0);
+        for (int i = 0; i < count; i++) {
+            var machine = lookup(new Location(level, readPos(in)), in.readLong());
+            CompoundTag tag = null;
+            if (machine != null) {
+                var scope = ScopedValue.where(BlockInteraction.ACTIVE, Map.of(level, machine.view()));
+                tag = scope.call(machine::saveData);
+            }
+            int before = out.writerIndex();
+            try {
+                out.writeNbt(tag);
+            } catch (IndexOutOfBoundsException tooLarge) {
+                if (i == 0) throw tooLarge;
+                out.writerIndex(before);
+                break;
+            }
+            if (tag != null) checkpoints.put(machine, tag.copy());
+            out.setInt(0, i + 1);
+        }
+        // A failed serialization must leave the entire batch on its previous checkpoint.
+        checkpoints.forEach((machine, tag) -> machine.saved = tag);
     }
 
     private static ServerLevel readLevel(MinecraftServer server, FriendlyByteBuf in) {
@@ -284,23 +333,19 @@ final class MachineRuntime {
             machine.ticked = true;
         }
 
-        void write(FriendlyByteBuf out, long revision) {
+        void write(FriendlyByteBuf out, long revision, boolean checkpoint) {
             var level = location.level();
             var entity = machine.entity;
+            boolean stateChanged = entity.getBlockState() != state;
+            boolean save = checkpoint || !reused || accepted || !extracted.isEmpty() || stateChanged;
             out.writeBoolean(accepted);
-            var data = entity.saveWithFullMetadata(level.registryAccess());
-            var update = entity.getUpdateTag(level.registryAccess());
-            boolean changed = !reused || !data.equals(saved) || !update.equals(machine.client);
-            out.writeBoolean(changed);
-            if (changed) {
-                out.writeNbt(data);
-                out.writeNbt(update);
-                machine.saved = data.copy();
-                machine.client = update.copy();
-            }
+            out.writeNbt(save ? machine.checkpoint() : null);
+            boolean update = !reused || stateChanged || machine.clientUpdate;
+            machine.clientUpdate = false;
+            out.writeNbt(update ? entity.getUpdateTag(level.registryAccess()) : null);
             machine.savedState = entity.getBlockState();
             machine.revision = revision;
-            if (entity.getBlockState() == state) out.writeNbt(null);
+            if (!stateChanged) out.writeNbt(null);
             else out.writeWithCodec(NbtOps.INSTANCE, BlockState.FULL_CODEC, entity.getBlockState());
             if (extracted.isEmpty()) out.writeNbt(null);
             else out.writeWithCodec(level.registryAccess().createSerializationContext(NbtOps.INSTANCE),
@@ -320,7 +365,10 @@ final class MachineRuntime {
         long started = System.nanoTime();
         var level = readLevel(server, in);
         long time = in.readLong();
-        boolean serverBoundary = in.readBoolean();
+        int flags = in.readUnsignedByte();
+        if ((flags & ~(SERVER_PRE | SERVER_POST | CHECKPOINT)) != 0) {
+            throw new IllegalArgumentException("Invalid machine batch flags " + flags);
+        }
         long reading = System.nanoTime();
         int count = readCount(in);
         var frames = new ArrayList<Frame>(count);
@@ -330,8 +378,8 @@ final class MachineRuntime {
         for (int i = 0; i < count; i++) {
             var location = new Location(level, readPos(in));
             long revision = in.readLong();
-            var cached = revision == 0 ? null : LOADED.get(location);
-            if (revision != 0 && (cached == null || cached.revision != revision || cached.entity.isRemoved())) {
+            var cached = lookup(location, revision);
+            if (revision != 0 && cached == null) {
                 // No callbacks have run. Ask for the authoritative snapshot once.
                 out.writeVarInt(-1);
                 return;
@@ -360,6 +408,9 @@ final class MachineRuntime {
         long readNanos = System.nanoTime() - reading;
         for (var pos : blocks.keySet()) chunks.add(ChunkPos.pack(pos));
 
+        // An empty batch still runs the event cycle against the last known region.
+        var view = frames.isEmpty() ? REGIONS.getOrDefault(level, EMPTY).at(time, true)
+                : new BlockInteraction.View(blocks, chunks, heights, time, true, false);
         int start = out.writerIndex();
         try {
             server.getWorldData().overworldData().setGameTime(time);
@@ -369,51 +420,67 @@ final class MachineRuntime {
                 blocks.put(frame.location.pos(), frame.machine.snapshot());
                 if (!frame.machine.entity.hasLevel()) fresh.add(frame.machine);
             }
-            var view = new BlockInteraction.View(blocks, chunks, heights, time, true, false);
             var previous = REGIONS.put(level, view);
             long writeNanos = ScopedValue.where(BlockInteraction.ACTIVE, Map.of(level, view)).call(() -> {
                 // All positions and capabilities must resolve before the first load callback.
                 for (var machine : fresh) machine.entity.setLevel(level);
-                if (previous != null) invalidateChanges(level, previous, view);
+                if (previous != null && !frames.isEmpty()) invalidateChanges(level, previous, view, frames);
                 for (var machine : fresh) machine.entity.clearRemoved();
                 for (var machine : fresh) machine.entity.onLoad();
+                if ((flags & SERVER_PRE) != 0) {
+                    withServer(server, time, () -> EventHooks.fireServerTickPre(() -> false, server));
+                }
+                EventHooks.fireLevelTickPre(level, () -> false);
                 for (var frame : frames) frame.tick(previous, view);
                 // A later ticker may have transferred resources into an earlier machine.
                 for (var frame : frames) {
                     if (frame.extract) frame.extracted = frame.machine.extract();
                 }
-                // Network mods transfer resources during Post. Save the resulting
-                // balances, including transfers to machines ticked earlier.
+                // Post callbacks can transfer resources before we take checkpoints.
                 EventHooks.fireLevelTickPost(level, () -> false);
-                if (serverBoundary) {
+                if ((flags & SERVER_POST) != 0) {
                     withServer(server, time, () -> EventHooks.fireServerTickPost(() -> false, server));
                 }
                 long revision = ++nextRevision;
                 out.writeVarInt(count);
                 out.writeLong(revision);
                 long writing = System.nanoTime();
-                for (var frame : frames) frame.write(out, revision);
+                for (var frame : frames) frame.write(out, revision, (flags & CHECKPOINT) != 0);
                 return System.nanoTime() - writing;
             });
             out.writeLong(System.nanoTime() - started);
             out.writeLong(readNanos + writeNanos);
         } catch (RuntimeException | Error failure) {
             out.writerIndex(start);
-            discard(level);
+            if (REGIONS.get(level) == view) {
+                discard(level);
+            } else {
+                // Preparation may have loaded only part of the batch before installing the view.
+                for (var frame : frames) {
+                    if (frame.machine != null) discard(frame.location);
+                }
+            }
             throw failure;
         }
     }
 
-    private static void invalidateChanges(ServerLevel level, BlockInteraction.View previous, BlockInteraction.View view) {
-        // A capability cache can retain an inventory even after it disappears from the projection.
+    private static void invalidateChanges(ServerLevel level, BlockInteraction.View previous,
+                                          BlockInteraction.View view, List<Frame> frames) {
+        // A projection only describes ticking positions. Keep inactive entities available
+        // for explicit snapshots until Calcite releases them with machine_unload.
         for (var entry : previous.blocks().entrySet()) {
             var pos = entry.getKey();
             var before = entry.getValue();
             var after = view.block(pos);
-            if (before.entity() != null && after.entity() == null) {
-                var removed = LOADED.remove(new Location(level, pos));
-                if (removed != null) removed.detach();
-            } else if (before.entity() == null && before.state() != after.state()) {
+            if (after.entity() == null && (before.entity() != null || before.state() != after.state())) {
+                level.invalidateCapabilities(pos);
+            }
+        }
+        // A returning machine can have a cached negative lookup from its inactive period.
+        for (var frame : frames) {
+            var pos = frame.location.pos();
+            if (frame.machine.ticked && previous.block(pos).entity() != frame.machine.entity) {
+                frame.neighborChanged = true;
                 level.invalidateCapabilities(pos);
             }
         }

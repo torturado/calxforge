@@ -13,6 +13,7 @@ import java.nio.channels.Channels;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Path;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.network.FriendlyByteBuf;
@@ -23,7 +24,7 @@ import net.minecraft.server.MinecraftServer;
 final class FeatureBridge implements AutoCloseable {
     private final ServerSocketChannel listener;
     private final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1,
-            Thread.ofPlatform().daemon().name("CalxForge feature timer").factory());
+            Thread.ofPlatform().daemon().name("Feature timer").factory());
 
     FeatureBridge(MinecraftServer server, Path socket) throws IOException {
         deadlines.setRemoveOnCancelPolicy(true);
@@ -34,17 +35,27 @@ final class FeatureBridge implements AutoCloseable {
             listener.close();
             throw failure;
         }
-        Thread.ofPlatform().daemon().name("CalxForge features").start(() -> {
+        Thread.ofPlatform().daemon().name("Feature accept").start(() -> accept(server));
+    }
+
+    private void accept(MinecraftServer server) {
+        // A placement alternates short local reads and writes for each cube.
+        // Keep the entire batch on one thread, including blocking socket I/O.
+        int parallelism = Math.clamp(Runtime.getRuntime().availableProcessors(), 2, 32);
+        var factory = Thread.ofPlatform().daemon().name("Feature IO ", 0).factory();
+        try (var workers = Executors.newFixedThreadPool(parallelism, factory)) {
             while (listener.isOpen()) {
                 try {
                     var channel = listener.accept();
-                    Thread.startVirtualThread(() -> serve(server, channel));
+                    workers.execute(() -> serve(server, channel));
                 } catch (IOException failure) {
                     if (listener.isOpen()) LogUtils.getLogger().error("Feature listener failed", failure);
                     return;
                 }
             }
-        });
+        } finally {
+            deadlines.shutdown();
+        }
     }
 
     private void serve(MinecraftServer server, SocketChannel channel) {
@@ -81,6 +92,5 @@ final class FeatureBridge implements AutoCloseable {
 
     @Override public void close() throws IOException {
         listener.close();
-        deadlines.shutdown();
     }
 }

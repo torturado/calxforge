@@ -14,7 +14,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 abstract class MachineServerLevelMixin {
     @Inject(method = "sendBlockUpdated", at = @At("HEAD"), cancellable = true)
     private void calxforge$blockUpdate(BlockPos pos, BlockState before, BlockState after, int flags, CallbackInfo ci) {
-        if (BlockInteraction.view((ServerLevel) (Object) this) != null) ci.cancel();
+        var view = BlockInteraction.view((ServerLevel) (Object) this);
+        if (view == null) return;
+        var block = view.blocks().get(pos);
+        if (block != null) block.blockUpdated();
+        ci.cancel();
     }
 
     @Inject(method = "isPositionEntityTicking", at = @At("HEAD"), cancellable = true)

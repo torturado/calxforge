@@ -117,7 +117,7 @@
  import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
  import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
  import plugin.registries.{Def as PluginDef, PluginRegistries}
-+import server.machines.{MachineFrame, MachineOffer, MachineSnapshot, MachineStats, level_tick, machine_batch, unload_machine}
++import server.machines.{MachineFrame, MachineOffer, MachineSnapshot, MachineStats, level_tick, machine_batch, same_machine, snapshot_batch, unload_machine}
  import world.block_entity_ticks.{PLUGIN_TICKER}
  import world.block_entity_updates.{CLIENT_DATA, custom_update_tag}
  import world.level_queue.{LevelQueue, QueueEntry}
@@ -142,7 +142,15 @@
          self.versions = u64(dim) << VERSION_SHIFT
          self.key = key
          // Its adventure predicates' numbers below 0, apart from each other level's and from the
-@@ -19560,6 +19568,15 @@
+@@ -14479,6 +14487,7 @@
+                 else { _ = after.remove(String(key)) }
+             }
+             if Tag.Compound(after.copy()) == Tag.Compound(before.copy()) { return false }
++            _ = self.machine_snapshots.remove(pos.pack())
+             self.columns.block_entities[k].insert(pos, Tag.Compound(after))
+             self.touched(k)
+             self.block_updated(x, y, z)
+@@ -19560,6 +19569,15 @@
      fn remove_binding(mut self, p: i64) {
          self.flush_hoppers()
          let old = self.bindings.remove(p) else return
@@ -158,7 +166,7 @@
          _ = self.resting.remove(p)
          if old.ticker == HOPPER_TICKER {
              self.hopper_pos_set.remove(p)
-@@ -19714,7 +19731,9 @@
+@@ -19714,7 +19732,9 @@
          if let regs = self.custom_block_entities {
              if let entry = regs.value.named(REGISTRY_BLOCK_ENTITY_TYPE, kind.copy()) {
                  if let PluginDef.BlockEntity(def) = entry.def {
@@ -169,15 +177,122 @@
                  }
              }
          }
-@@ -38461,6 +38480,173 @@
+@@ -21079,6 +21099,12 @@
+         // None while it's not to save, as `ChunkMap.tick` skips `processUnloads` (CAL-165).
+         if not self.no_save {
+             _ = self.dm.drop_unloaded()
++            // pop_unload releases the holder. Leave it queued until the live data
++            // of every machine about to unload has reached its native chunk.
++            if self.dm.unloads_queued() > 0 and not self.snapshot_machines(unloading: true) {
++                self.flush_light()
++                return
++            }
+             while self.dm.unloads_queued() > 0 {
+                 // Vanilla runs all but the last 2000 tasks even when out of tick time.
+                 if self.dm.unloads_queued() <= 2000 {
+@@ -23983,6 +24009,7 @@
+     }
+
+     pub fn save_all_flush_with<F: FnMut(u64, ChunkPos)>(mut self, listening: bool, notice: F) {
++        if not self.snapshot_machines() { return }
+         self.eager_join()
+         if self.opened {
+             self.wait_light_saves(true)
+@@ -28508,6 +28535,7 @@
+     /// the level saves like vanilla, here too, as vanilla's are (CAL-261), a flat one with nothing
+     /// set in it counted among them but not written (CAL-1318).
+     pub fn save_eagerly(mut self, now: i64, all: bool) {
++        if all and not self.snapshot_machines() { return }
+         self.eager_join()
+         if not self.opened or self.eager_order.is_empty() {
+             return
+@@ -28551,6 +28579,11 @@
+                 }
+                 continue
+             }
++            if not self.snapshot_machines(some(k)) {
++                left.push_last(k)
++                min_ready = -1
++                continue
++            }
+             self.eager.remove(k)
+             // `ChunkMap.save` flushes its points of interest first (CAL-960).
+             self.flush_pois(k)
+@@ -28818,6 +28851,7 @@
+     // The chunk at `k` as it's saved now it's held whole, with its rest as it is: its block
+     // entities, and its ticks if it's full; none if it isn't (CAL-145).
+     fn snapshot(mut self, k: i64) -> Whole? {
++        if not self.snapshot_machines(some(k)) { return none }
+         if self.columns.hopper_batch == none and (self.columns.block_entities.contains(k) or self.live_vib_chunks.contains(k)) {
+             if not self.columns.block_entities.contains(k) {
+                 if self.columns.ensure_block_entities(k) {
+@@ -38461,6 +38495,241 @@
  }
 
  impl Level {
-+    pub fn mod_level_tick(mut self, before: bool, boundary: bool) {
++    fn mod_level_tick(mut self, flags: u8) {
 +        let socket = self.machine_socket.copy() else return
-+        if not level_tick(socket, self.key, self.game_time, before, boundary) {
++        let start = unsafe { Instant.now() }
++        if not level_tick(socket, self.key, self.game_time, flags) {
 +            self.lines.push(Entry.warn("NeoForge level tick failed at {self.key}"))
 +        }
++        self.machine_stats.levels_ns += unsafe { Instant.now() }.nanos_since(start)
++    }
++
++    /// The revision identifies the last batch. Read only machines that have run
++    /// since their last checkpoint. A native edit supersedes an older Java copy.
++    fn read_machines(mut self, positions: List<(BlockPos, i64)>) -> bool {
++        if positions.is_empty() { return true }
++        let socket = self.machine_socket.copy() else return false
++        let start = unsafe { Instant.now() }
++        let updates = match snapshot_batch(socket, self.key, positions) {
++            ok(tags) => tags,
++            err(problem) => {
++                self.lines.push(Entry.warn("Machine snapshot failed at {self.key}: {problem.message}"))
++                return false
++            },
++        }
++        self.machine_stats.saves_ns += unsafe { Instant.now() }.nanos_since(start)
++        self.machine_stats.snapshots += u64(positions.len())
++        for (i, update) in updates.enumerate() {
++            let (pos, revision) = positions[i]
++            let saved = update else {
++                self.lines.push(Entry.warn("Machine snapshot failed at {self.key} {pos.x} {pos.y} {pos.z}: stale revision"))
++                return false
++            }
++            if not self.machine_snapshots.contains(pos.pack()) { return false }
++            let last = self.machine_snapshots[pos.pack()].copy()
++            if last.revision != revision or not same_machine(last.saved, saved) { return false }
++            if last.saved != saved {
++                if not self.put_custom_block_entity(pos.x, pos.y, pos.z, some(saved.copy()), none) { return false }
++            }
++            let snapshot = mut self.machine_snapshots.find(pos.pack()) else return false
++            snapshot.saved = saved.copy()
++            snapshot.pending = false
++        }
++        return true
++    }
++
++    pub fn snapshot_machine(mut self, pos: BlockPos) -> bool {
++        if not self.machine_snapshots.contains(pos.pack()) or not self.machine_snapshots[pos.pack()].pending { return true }
++        let revision = self.machine_snapshots[pos.pack()].revision
++        return self.read_machines([(pos, revision)])
++    }
++
++    pub fn snapshot_machines(mut self, chunk: i64? = none, unloading: bool = false) -> bool {
++        if self.machine_snapshots.is_empty() { return true }
++        if let key = chunk {
++            if not self.chunk_tickers.contains(key) { return true }
++        }
++        var pending = List<(BlockPos, i64)>()
++        for (packed, last) in self.machine_snapshots {
++            if not last.pending { continue }
++            let pos = BlockPos.unpack(packed)
++            if chunk != none and chunk != some(pos.chunk().pack()) { continue }
++            if unloading and self.dm.unloading(pos.chunk().pack()) == none { continue }
++            pending.push((pos, last.revision))
++        }
++        return self.read_machines(pending)
 +    }
 +
 +    fn machine_offer(mut self, f: Facts, pos: BlockPos) -> MachineOffer? {
@@ -241,12 +356,16 @@
 +        return neighbors
 +    }
 +
++    pub fn machines_queued(self) -> bool {
++        return not self.machine_queue.is_empty()
++    }
++
 +    /// Take one snapshot after native block entity ticks. A hopper can be both an
 +    /// output and a neighbor's input, so reserve each inventory only once.
-+    pub fn flush_machines(mut self, boundary: bool) -> List<(BlockPos, u32, u32)> {
++    pub fn flush_machines(mut self, flags: u8) -> List<(BlockPos, u32, u32)> {
 +        var changes = List<(BlockPos, u32, u32)>()
 +        if self.machine_queue.is_empty() {
-+            self.mod_level_tick(false, boundary)
++            self.mod_level_tick(flags)
 +            return changes
 +        }
 +        let queue = self.machine_queue.copy()
@@ -277,21 +396,23 @@
 +            }
 +            let height = self.height_at(MOTION_BLOCKING, x, z) ?? (y + 1)
 +            var revision: i64 = 0
++            var pending = false
 +            if let last = self.machine_snapshots.find(pos.pack()) {
 +                if last.state == state and last.saved == saved and last.client == previous {
 +                    revision = last.revision
++                    pending = last.pending
 +                }
 +            }
-+            frames.push(MachineFrame { revision: revision, pos: pos, state: state, saved: saved, previous: previous, power: power, offer: offer, output: output, height: height })
++            frames.push(MachineFrame { pending: pending, revision: revision, pos: pos, state: state, saved: saved, previous: previous, power: power, offer: offer, output: output, height: height })
 +            seen.insert(pos.pack())
 +        }
 +        if frames.is_empty() {
-+            self.mod_level_tick(false, boundary)
++            self.mod_level_tick(flags)
 +            return changes
 +        }
 +        let neighbors = self.machine_neighbors(frames, mut seen)
 +        self.machine_stats.ticks += 1
-+        let results = match machine_batch(socket, self.key, self.game_time, f, items.value, frames, neighbors, boundary, mut self.machine_stats) {
++        let results = match machine_batch(socket, self.key, self.game_time, f, items.value, frames, neighbors, flags, mut self.machine_stats) {
 +            ok(reply) => {
 +                if reply == none { self.lines.push(Entry.warn("Machine worker unavailable at {self.key}")) }
 +                reply
@@ -301,7 +422,6 @@
 +                none
 +            },
 +        } else {
-+            self.machine_snapshots.clear()
 +            let retry = self.game_time + 20
 +            for frame in frames {
 +                let pos = frame.pos
@@ -321,17 +441,22 @@
 +                let (to, slot) = frames[i].output!
 +                if not self.set_container_slot_at(to.x, to.y, to.z, slot, some(stack.copy())) { continue }
 +            }
-+            if let saved = result.saved {
-+                let client = result.client.copy()!
-+                let send = frames[i].previous != some(Tag.Compound(client.copy()))
-+                if frames[i].saved != saved or send {
-+                    if not self.put_custom_block_entity(x, y, z, some(saved.copy()), some(client.copy())) { continue }
-+                    if send { self.block_updated(x, y, z) }
-+                }
-+                self.machine_snapshots.insert(pos.pack(), MachineSnapshot { revision: result.revision, state: result.state, saved: saved.copy(), client: some(Tag.Compound(client)) })
-+            } else if let last = mut self.machine_snapshots.find(pos.pack()) {
++            let send = if let update = result.client { frames[i].previous != some(Tag.Compound(update.copy())) } else { false }
++            let changed = if let saved = result.saved { frames[i].saved != saved } else { false }
++            if changed or send {
++                if not self.put_custom_block_entity(x, y, z, result.saved, result.client) { continue }
++                if send { self.block_updated(x, y, z) }
++            }
++            if let last = mut self.machine_snapshots.find(pos.pack()) {
 +                last.revision = result.revision
 +                last.state = result.state
++                last.pending = result.saved == none
++                if let saved = result.saved { last.saved = saved.copy() }
++                if let client = result.client { last.client = some(Tag.Compound(client.copy())) }
++            } else {
++                let saved = result.saved else continue
++                let client = if let tag = result.client { some(Tag.Compound(tag.copy())) } else { frames[i].previous.copy() }
++                self.machine_snapshots.insert(pos.pack(), MachineSnapshot { revision: result.revision, state: result.state, saved: saved.copy(), client: client })
 +            }
 +            if result.accepted { self.hopper_moved(frames[i].offer.copy()!.hopper) }
 +            if result.extracted != none { self.hopper_moved(frames[i].output!.0) }
@@ -350,7 +475,7 @@
  import protocol.configuration.{ClientboundRegistryData}
  import protocol.common.{ClientboundUpdateTags}
 -import server.runtime.{ModResult, add_roots, mod_event}
-+import server.machines.{MachineStats}
++import server.machines.{MachineStats, profile as machine_profile}
 +import server.runtime.{BlockInteraction, ModMenu, ModResult, add_roots, mod_event}
 
  import server.address_limit.{LatelyNamed, is_public}
@@ -365,19 +490,80 @@
      neoforge_query: List<u8> = []
      pending_plugin_pack: PluginPackUpdate? = none
      debug_info: ClientDebugInfo = ClientDebugInfo()
-@@ -22033,6 +22037,11 @@
+@@ -13314,6 +13318,7 @@
+             self.save_pregen()
+         }
+         self.logs.push(Entry.info(String("Saving worlds")).calcite(Look.Words(console_saving_world(self.locale))))
++        if not self.snapshot_machines() { self.restart_io_failed = true }
+         self.prepare_world_save(false)
+         self.rpc_notify("server/saving", none)
+         for d in self.all_levels() {
+@@ -17161,6 +17166,10 @@
+         if self.halted {
+             return
+         }
++        if not self.snapshot_machines() {
++            self.stop_due = true
++            return
++        }
+         self.end_diags()
+         self.halted = true
+         if let c = self.supervisor {
+@@ -17427,6 +17436,7 @@
+     // flush save path (`ServerChunkCache.save(true)` + `PersistentEntitySectionManager.saveAll()`)
+     // and syncs all storage to disk before returning (`saved_synced`, CAL-1130, CAL-1418).
+     fn save_all(mut self, force: bool, flush: bool) -> bool {
++        if not self.snapshot_machines() { return false }
+         self.live_save(false)
+         self.note_alloc_activity()
+         if flush {
+@@ -18407,6 +18417,7 @@
+     // `true` when an atomic batch was committed, `false` when more staging or saver catch-up is
+     // needed on the next tick (CAL-1761, D2604).
+     fn journal_snapshot_live(mut self) -> bool {
++        if not self.snapshot_machines() { return false }
+         let now = self.journal_server_tick
+         let saver_busy = if let sv = self.saving { sv.busy() } else { false }
+         let any_dirty = self.has_journal_dirty()
+@@ -18476,6 +18487,7 @@
+         let server_tick = self.journal_server_tick
+         let dims = self.all_levels()
+         if drain_all {
++            if not self.snapshot_machines() { return }
+             self.drain_all_journal_chunks(dims.copy())
+         }
+         let progress_shares = journal_batches_in(JOURNAL_PROGRESS_TICKS, self.journal_every)
+@@ -21164,6 +21176,9 @@
+     /// The tick that ran took `took` nanoseconds, kept where it ran on past its autosave, as
+     /// `tickServer` tallies it, by its count among the last 100 (CAL-360).
+     pub fn tick_took(mut self, took: u64) {
++        if self.levels_ready and self.tallied and self.tick_rate.runs and not self.levels.is_empty() {
++            self.levels[0].machine_stats.tick_ns += took
++        }
+         if self.weather_loan_audit and self.levels_ready and self.tallied {
+             println("audit-weather-tick tick={self.ticks} wall={took}")
+             for (kind, wave) in [("spawn", self.spawn_wave_audit), ("mob", self.mob_wave_audit), ("random", self.random_wave_audit)] {
+@@ -22033,6 +22048,14 @@
                      let target = millis_text(u64.wrap(self.tick_rate.nanos))
                      self.success(source, Component.translatable("commands.tick.query.rate.running", [Component.literal(rate.copy()), Component.literal(busy.copy()), Component.literal(target)]), false, replay_check: false)
                  }
 +                var stats = MachineStats {}
 +                for d in self.all_levels() { stats.add(self.levels[d].machine_stats) }
-+                if self.levels[0].machine_socket != none {
++                if let socket = self.levels[0].machine_socket.copy() {
 +                    self.success(source, Component.literal(stats.summary()), false, replay_check: false)
++                    if let line = machine_profile(socket, stats) {
++                        self.success(source, Component.literal(line), false, replay_check: false)
++                    }
 +                }
                  var samples = self.tick_times.copy()
                  while samples.len() < 100 {
                      samples.push(0)
-@@ -22398,11 +22407,26 @@
+@@ -22394,15 +22417,39 @@
+
+     // WHOLE holds the lent state throughout, so no actor needs a new share before levels tick.
+     fn world_phase(mut self, now: u64) {
++        let start = unsafe { Instant.now() }
+         self.open_rules()
          self.player_callbacks(PluginPhase.World)
          self.profiler.lap(STEP_PLUGIN_TURNS)
          self.observe_hands()
@@ -394,11 +580,19 @@
 +        for d in dimensions {
              push_context_values("level", [i64.wrap(d)])
 +            let ticking = active.contains(d)
-+            if ticking { self.levels[d].mod_level_tick(true, d == active[0]) }
              self.tick_level(d)
 +            if ticking {
-+                let last = d == active[active.len() - 1]
-+                for (pos, state, next) in self.levels[d].flush_machines(last) {
++                var flags: u8 = 0
++                if d == active[0] { flags |= 1 }
++                if d == active[active.len() - 1] { flags |= 2 }
++                if self.journal_every > 0 and self.journal_in <= 1 { flags |= 4 }
++                let began = unsafe { Instant.now() }
++                let had_machines = self.levels[d].machines_queued()
++                let changes = self.levels[d].flush_machines(flags)
++                if had_machines {
++                    self.levels[d].machine_stats.machines_ns += unsafe { Instant.now() }.nanos_since(began)
++                }
++                for (pos, state, next) in changes {
 +                    if self.levels[d].read_block(pos.x, pos.y, pos.z) == some(state) {
 +                        _ = self.write_block(d, pos.x, pos.y, pos.z, next, 3)
 +                    }
@@ -407,7 +601,17 @@
              pop_context()
              // What the codec threads have encoded goes as the tick goes on (D576).
              let p_enc_0 = self.profiler.clock_ns()
-@@ -35655,7 +35679,7 @@
+@@ -22421,6 +22468,9 @@
+         self.profiler.part(STEP_CONNECTIONS)
+         self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
+         if self.plugins_listen(EVENT_TICK_END) { self.player_callbacks(PluginPhase.WorldEnd) }
++        if self.tick_rate.runs and not self.levels.is_empty() {
++            self.levels[0].machine_stats.world_ns += unsafe { Instant.now() }.nanos_since(start)
++        }
+         self.close_rules()
+         self.profiler.lap(STEP_PLUGIN_TURNS)
+     }
+@@ -35655,7 +35705,7 @@
                      return open
                  }
                  // What its codec checks as it's read stops the connection now, not as it'd run.
@@ -416,7 +620,7 @@
                      self.fault(mut con, decode_exception(fault))
                      return false
                  }
-@@ -35739,7 +35763,7 @@
+@@ -35739,7 +35789,7 @@
          let r = Reader.new(packet_bytes(id, body))
          let ok(got) = isolate_owned(PlayBytes { reader: r, test: false }, decode_play) else return false
          let p = got.got else return false
@@ -425,7 +629,7 @@
      }
 
      // Whether the connection's `_id` query property matches `allowed-connection-ids`, matching
-@@ -37594,7 +37618,10 @@
+@@ -37594,7 +37644,10 @@
                          return false
                      }
                      con.neoforge_query.clear()
@@ -436,7 +640,7 @@
                          con.hooks.client_channels.insert(ch.copy())
                      }
                      self.send_nf_payload(mut con, "neoforge", "network", setup.network.copy())
-@@ -38276,6 +38303,10 @@
+@@ -38276,6 +38329,10 @@
      }
 
      fn dispatch_mod(mut self, con: mut Connection, event: String, text: String) -> ModResult? {
@@ -447,7 +651,7 @@
          let socket = variable("CALXFORGE_SOCKET") else return none
          let p = con.profile.copy() else return none
          var w = Writer.new()
-@@ -38302,6 +38333,11 @@
+@@ -38302,6 +38359,11 @@
              w.bool(item != none)
              if let stack = item { w.nbt(stack) }
          }
@@ -459,7 +663,7 @@
          let items = self.packet_items.copy() else return none
          if w.problem() != none { return none }
          let result = mod_event(socket, w.into_bytes(), items) else {
-@@ -38309,6 +38345,31 @@
+@@ -38309,6 +38371,31 @@
              if event != "leave" { self.system_message(mut con, Component.literal("NeoForge event failed").colored("red")) }
              return none
          }
@@ -491,7 +695,7 @@
          // Apply only fully decoded and saveable inventory changes.
          if con.player.status.xp_level != result.xp_level or con.player.status.xp_progress != result.xp_progress or con.player.status.xp_total != result.xp_total {
              con.player.status.xp_level = result.xp_level
-@@ -38322,7 +38383,14 @@
+@@ -38322,7 +38409,14 @@
              con.player.inventory.set_slot(id, con.player.selected, stack.copy())
          }
          if event != "leave" {
@@ -507,7 +711,7 @@
              for drop in result.drops { self.drop_unfit(mut con, drop) }
              for (group, ticks) in result.cooldowns { self.add_cooldown(mut con, group, ticks) }
              for (overlay, message) in result.messages {
-@@ -39677,7 +39745,10 @@
+@@ -39677,7 +39771,10 @@
 
      fn block_entity_callback(mut self, d: usize, pos: BlockPos, state: u32, id: u32, generation: u32) {
          if self.levels[d].read_block(pos.x, pos.y, pos.z) != some(state) { return }
@@ -519,7 +723,7 @@
          let world = self.plugin_world_handle(d)
          let rest = BlockTickCall { world: world, x: pos.x, y: pos.y, z: pos.z, state: state }.encode()
          _ = self.call_back(d, caller, BLOCK_CALLBACK_TICK, rest, pos.x >> 4, pos.z >> 4, generation)
-@@ -52067,6 +52138,10 @@
+@@ -52067,6 +52164,10 @@
      // menu's. A click vanilla throws on is logged and disconnects the player, `packet_failed`
      // (CAL-3028).
      fn container_click(mut self, con: mut Connection, c: ServerboundContainerClick) -> bool {
@@ -530,7 +734,7 @@
          var click = match self.click_of(c) {
              ClickRead.Unready => return true,
              ClickRead.Fault(f) => {
-@@ -52202,6 +52277,10 @@
+@@ -52202,6 +52303,10 @@
      // `doCloseContainer`, as `handleContainerClose` runs it whatever container the client names:
      // the container's menu they have open closed (CAL-144), else the inventory menu's `removed`.
      fn close_menu(mut self, con: mut Connection) {
@@ -541,7 +745,7 @@
          if con.player.container != none or con.player.live_menu != none {
              self.close_container(mut con)
          } else {
-@@ -52272,6 +52351,7 @@
+@@ -52272,6 +52377,7 @@
      // `closeContainer`, and the next container ID, from 1 to 100. False, and nothing done, until
      // the item registries are read.
      fn menu_opening(mut self, con: mut Connection) -> bool {
@@ -549,7 +753,16 @@
          if not self.items_ready() {
              return false
          }
-@@ -54983,6 +55063,10 @@
+@@ -53511,7 +53617,7 @@
+         } else if p.update == 1 {
+             if mode == "SAVE" {
+                 let low = (x + i32(p.offset_x).max(-48).min(48), y + i32(p.offset_y).max(-48).min(48), z + i32(p.offset_z).max(-48).min(48))
+-                self.live_reads_for(mut con, d, low, (low.0 + i32(p.size_x).max(0).min(48) - 1, low.1 + i32(p.size_y).max(0).min(48) - 1, low.2 + i32(p.size_z).max(0).min(48) - 1))
++                if not self.live_reads_for(mut con, d, low, (low.0 + i32(p.size_x).max(0).min(48) - 1, low.1 + i32(p.size_y).max(0).min(48) - 1, low.2 + i32(p.size_z).max(0).min(48) - 1)) { return }
+             }
+             let written = mode == "SAVE" and self.write_structure(d, f, x, y, z, name)
+             let key = if written { "structure_block.save_success" } else { "structure_block.save_failure" }
+@@ -54983,6 +55089,10 @@
      // `closeContainer`: the client told its menu's closed, `ClientboundContainerClosePacket`,
      // then `doCloseContainer` (CAL-144).
      fn close_and_tell(mut self, con: mut Connection) {
@@ -560,7 +773,7 @@
          let id = match con.player.container {
              some(open) => open.id,
              none => if let live = con.player.live_menu { live.window } else { 0 },
-@@ -57624,7 +57708,11 @@
+@@ -57624,7 +57734,11 @@
                  if con.player.container != none {
                      invalidate = true
                  }
@@ -573,7 +786,24 @@
                  if not self.container_valid(con) {
                      invalidate = true
                      self.close_and_tell(mut con)
-@@ -107345,6 +107433,65 @@
+@@ -95583,6 +95697,16 @@
+         if not to_ask.is_empty() { self.ask_hidden_batch(d, to_ask) }
+     }
+
++    fn snapshot_machines(mut self) -> bool {
++        for d in self.all_levels() {
++            if not self.levels[d].snapshot_machines() {
++                self.logs.push(Entry.warn("Machine snapshot failed in {self.world.dims[d].id.to_string()}, deferring save"))
++                return false
++            }
++        }
++        return true
++    }
++
+     fn prepare_world_save(mut self, close_tickets: bool) {
+         for d in self.all_levels() {
+             self.flush_generated_entities(d, true)
+@@ -107345,6 +107469,67 @@
          return outcome.cancelled
      }
 
@@ -586,7 +816,7 @@
 +
 +    // Re-read the block on every request. Its properties and inventory may
 +    // change while the screen is open, but a replacement invalidates the menu.
-+    fn mod_menu_snapshot(self, con: Connection, menu: ModMenu) -> BlockInteraction? {
++    fn mod_menu_snapshot(mut self, con: Connection, menu: ModMenu) -> BlockInteraction? {
 +        let d = menu.dim
 +        let (x, y, z) = (menu.hit.pos.x, menu.hit.pos.y, menu.hit.pos.z)
 +        if not can_replace_menu(con, d) or con.player.live_menu != none { return none }
@@ -595,6 +825,7 @@
 +        let shared = self.levels[d].shared_env() else return none
 +        let state = self.levels[d].state_here(x, y, z) else return none
 +        if shared.value.facts.block(state) != menu.block or self.levels[d].block_entity_made_at(x, y, z) != menu.created { return none }
++        if not self.levels[d].snapshot_machine(menu.hit.pos) { return none }
 +        let entity = self.levels[d].saved_block_entity(x, y, z) else return none
 +        return some(BlockInteraction { hit: menu.hit, state: shared.value.facts.codec.encode_full(state), entity: some(entity) })
 +    }
@@ -624,6 +855,7 @@
 +        let state = self.levels[d].state_here(x, y, z) else return true
 +        if state < STATE_COUNT and (held == none or stack_item(held).starts_with("minecraft:")) { return false }
 +        let shared = self.levels[d].shared_env() else return true
++        if not self.levels[d].snapshot_machine(u.pos) { return true }
 +        var hit = u
 +        hit.hand = hand
 +        hit.direction = face
@@ -639,7 +871,7 @@
      // `handleUseItemOn` (CAL-139): the player using what one hand holds on the block they clicked.
      // The sequence number's acked as the connection next ticks, the most of those asked, one below
      // 0 throwing before anything's done, which disconnects them (CAL-3028); a hand past the last is
-@@ -107434,6 +107581,14 @@
+@@ -107434,6 +107619,14 @@
              // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
              var consumed = false
              if not self.demo_over(mut con) {
@@ -654,7 +886,34 @@
                  let answer = self.live_answers_use(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z))
                  if answer == 1 {
                      consumed = true
-@@ -117654,6 +117809,10 @@
+@@ -110373,7 +110566,7 @@
+                 // The block entity's components by their whole IDs, as `collectComponents`
+                 // gives them to `copy_name` and `copy_components`, and its saved data beside them
+                 // (CAL-770).
+-                self.live_reads(bd, (x, y, z), (x, y, z))
++                if not self.live_reads(bd, (x, y, z), (x, y, z)) { fail Failure.alone(Component.literal("Machine snapshot unavailable")) }
+                 let saved = self.levels[bd].saved_block_entity(x, y, z)
+                 if let be = saved.copy() {
+                     params.block_entity = some(collect_components(shared.value.items, be))
+@@ -113093,7 +113286,7 @@
+             return
+         }
+         let d = con.player.dim
+-        self.live_reads_for(mut con, d, (q.pos.x, q.pos.y, q.pos.z), (q.pos.x, q.pos.y, q.pos.z))
++        if not self.live_reads_for(mut con, d, (q.pos.x, q.pos.y, q.pos.z), (q.pos.x, q.pos.y, q.pos.z)) { return }
+         var tag: Tag? = none
+         if let Tag.Compound(m) = self.levels[d].saved_block_entity(q.pos.x, q.pos.y, q.pos.z) ?? Tag.End {
+             var bare = m.copy()
+@@ -113191,7 +113384,7 @@
+         // A block hidden from them is picked as their chunk's packet sent it (D2490).
+         let hidden = self.hidden_from(con, d, x, y, z)
+         let state = hidden ?? (self.block_at(d, f, x, y, z) ?? f.ids.air_state)
+-        if hidden == none and p.include_data and con.player.abilities.instabuild { self.live_reads_for(mut con, d, (x, y, z), (x, y, z)) }
++        if hidden == none and p.include_data and con.player.abilities.instabuild and not self.live_reads_for(mut con, d, (x, y, z), (x, y, z)) { return }
+         var asked: List<Tag?>? = none
+         if hidden == none and f.calls_back(state, BLOCK_PICK) {
+             let data = p.include_data and con.player.abilities.instabuild
+@@ -117654,6 +117847,10 @@
              // `calcite:expect/NAME` that a connection for NAME is opening, whose hello the next
              // tick waits for (CAL-1345).
              PlayIn.CustomPayload(c) => {
@@ -665,7 +924,7 @@
                  if c.channel.namespace == "calcite" and c.channel.path == "local_chat_v1" and con.local_chat_owner != none {
                      return self.local_chat(mut con, c.payload)
                  }
-@@ -117875,6 +118034,9 @@
+@@ -117875,6 +118072,9 @@
                  return self.container_click(mut con, c)
              },
              PlayIn.ContainerClose(c) => {
@@ -675,7 +934,7 @@
                  if let open = con.player.container {
                      if open.virtual_slots != none and c.container_id != open.id { return true }
                  }
-@@ -127192,7 +127354,7 @@
+@@ -127192,7 +127392,7 @@
      // Why a play packet doesn't read, as its codec checks it before vanilla hands it to the
      // server thread: an action past its kind's last, a click's or a creative slot's items
      // (CAL-150), a bundle selection under -1, and a beacon effect that isn't in the registry.
@@ -684,7 +943,7 @@
          match p {
              PlayIn.PlayerAction(a) => {
                  if a.action < 0 or a.action >= ACTIONS {
-@@ -127210,6 +127372,10 @@
+@@ -127210,6 +127410,10 @@
                  }
              },
              PlayIn.ContainerClick(c) => {
@@ -695,7 +954,63 @@
                  if let ClickRead.Fault(f) = self.click_of(c) {
                      return some(f)
                  }
-@@ -166529,6 +166695,7 @@
+@@ -130862,7 +131066,7 @@
+             },
+             DataTarget.Block(at) => {
+                 let (x, y, z, d) = try self.loaded_pos(source, at)
+-                if self.levels[d].found_block_entity(x, y, z) == none {
++                if not self.levels[d].snapshot_machine(BlockPos { x: x, y: y, z: z }) or self.levels[d].found_block_entity(x, y, z) == none {
+                     fail Failure.alone(Component.translatable("commands.data.block.invalid", []))
+                 }
+                 return Accessor.Block(d, x, y, z)
+@@ -130895,7 +131099,7 @@
+                 return Tag.Compound(JavaHashMap<String, Tag>())
+             },
+             Accessor.Block(d, x, y, z) => {
+-                self.live_reads(d, (x, y, z), (x, y, z))
++                if not self.live_reads(d, (x, y, z), (x, y, z)) { return Tag.Compound(JavaHashMap<String, Tag>()) }
+                 let saved = self.levels[d].saved_block_entity(x, y, z) ?? Tag.Compound(JavaHashMap<String, Tag>())
+                 return block_data_order(saved)
+             },
+@@ -135036,7 +135240,7 @@
+             }
+         }
+         let wanted = test.nbt else return true
+-        self.live_reads(d, (x, y, z), (x, y, z))
++        if not self.live_reads(d, (x, y, z), (x, y, z)) { fail Failure.alone(Component.literal("Machine snapshot unavailable")) }
+         let saved = self.levels[d].saved_block_entity(x, y, z) else return false
+         return compare_nbt(wanted, some(saved), true)
+     }
+@@ -135063,8 +135267,8 @@
+         let shared = self.levels[d].shared_env() else fail Failure.alone(Component.literal(cmd_cant_test_blocks(self.active_cmd_locale)))
+         let Env { facts: f, .. } = shared.value
+         let (ox, oy, oz) = (tx - min_x, ty - min_y, tz - min_z)
+-        self.live_reads(d, (min_x, min_y, min_z), (max_x, max_y, max_z))
+-        self.live_reads(d, (tx, ty, tz), (max_x + ox, max_y + oy, max_z + oz))
++        if not self.live_reads(d, (min_x, min_y, min_z), (max_x, max_y, max_z)) { fail Failure.alone(Component.literal("Machine snapshot unavailable")) }
++        if not self.live_reads(d, (tx, ty, tz), (max_x + ox, max_y + oy, max_z + oz)) { fail Failure.alone(Component.literal("Machine snapshot unavailable")) }
+         var count = 0
+         for z in min_z..max_z + 1 {
+             for y in min_y..max_y + 1 {
+@@ -136546,7 +136750,7 @@
+             some(b) => f.default_state(b),
+             none => air,
+         }
+-        self.live_reads(fd, (min_x, min_y, min_z), (max_x, max_y, max_z))
++        if not self.live_reads(fd, (min_x, min_y, min_z), (max_x, max_y, max_z)) { fail Failure.alone(Component.literal("Machine snapshot unavailable")) }
+         // Each block kept: where it goes, its state, its block entity's data, and what was there.
+         var solid = List<(i32, i32, i32, u32, Tag?, u32)>()
+         var with_entities = List<(i32, i32, i32, u32, Tag?, u32)>()
+@@ -138016,7 +138220,7 @@
+                     fail Failure.alone(Component.translatable("commands.drop.no_loot_table.block", [Component.translatable("block.{full[..colon]}.{full[colon + 1..]}", [])]))
+                 }
+                 named = some(table.copy())
+-                self.live_reads(ld, (x, y, z), (x, y, z))
++                if not self.live_reads(ld, (x, y, z), (x, y, z)) { fail Failure.alone(Component.literal("Machine snapshot unavailable")) }
+                 let be = self.levels[ld].saved_block_entity(x, y, z)
+                 // The source's entity its `THIS_ENTITY`, lent the level as loot reads it, with
+                 // what the block's table asks of it (CAL-678).
+@@ -166529,6 +166733,7 @@
      }
 
      fn take_out_with(mut self, con: mut Connection, goodbye: bool, journal_fresh: bool) -> bool {
@@ -703,3 +1018,39 @@
          if con.mod_level != none {
              con.mod_level = none
              _ = self.dispatch_mod(mut con, "leave", "")
+@@ -176007,6 +176212,7 @@
+         if self.halted {
+             return
+         }
++        if not self.snapshot_machines() { return }
+         self.end_diags()
+         self.link.restart_asked(reason, false)
+         self.restart.restarting = true
+@@ -183043,17 +183249,25 @@
+
+     // Has plugins' live instances bring their block entities from `low` to `high` of the level
+     // `d` up to date before a command reads them.
+-    fn live_reads(mut self, d: usize, low: (i32, i32, i32), high: (i32, i32, i32)) {
++    fn live_reads(mut self, d: usize, low: (i32, i32, i32), high: (i32, i32, i32)) -> bool {
++        if low == high {
++            if not self.levels[d].snapshot_machine(BlockPos { x: low.0, y: low.1, z: low.2 }) { return false }
++        } else if not self.levels[d].snapshot_machines() { return false }
+         for (plugin, input) in self.live_held(d, low, high) {
+             _ = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_BLOCK_ENTITY_READ), input)
+         }
++        return true
+     }
+
+     // As `live_reads`, for what the player of `con` has read.
+-    fn live_reads_for(mut self, con: mut Connection, d: usize, low: (i32, i32, i32), high: (i32, i32, i32)) {
++    fn live_reads_for(mut self, con: mut Connection, d: usize, low: (i32, i32, i32), high: (i32, i32, i32)) -> bool {
++        if low == high {
++            if not self.levels[d].snapshot_machine(BlockPos { x: low.0, y: low.1, z: low.2 }) { return false }
++        } else if not self.levels[d].snapshot_machines() { return false }
+         for (plugin, input) in self.live_held(d, low, high) {
+             self.live_tells(mut con, LIVE_CALL_BLOCK_ENTITY_READ, input, some(plugin))
+         }
++        return true
+     }
+
+     // Has the live instances with block entities in the chunks of `batch`, which the player of

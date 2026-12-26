@@ -2,8 +2,8 @@
 """Compare fresh NeoForge and native Calcite servers with real loopback clients on Linux."""
 import argparse
 import asyncio
-from collections import deque
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from collections import Counter, deque
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -32,6 +32,10 @@ MACHINES = (r"CalxForge machines ticks=(\d+) callbacks=(\d+) calls=(\d+) "
 COUNTERS = ("machine_ticks", "machine_callbacks", "machine_calls", "machine_sent_bytes",
             "machine_received_bytes", "machine_elapsed_ns", "machine_java_ns",
             "machine_codecs_ns", "machine_native_ns", "machine_nbt_bytes")
+PROFILE_COUNTERS = ("tick_ns", "world_ns", "machines_ns", "levels_ns", "saves_ns", "snapshots",
+                    "feature_batches", "feature_ns", "cubes", "cube_ns", "biomes", "biome_ns",
+                    "heights", "height_ns")
+PROFILE = "CalxForge profile " + " ".join(name + r"=(\d+)" for name in PROFILE_COUNTERS) + r"\b"
 
 
 def factory_config(path):
@@ -144,7 +148,7 @@ class Console:
                 if WORKER in text:
                     self.worker_stopped = True
                 if any(error in text for error in ("Calcite event failed", "lost connection:",
-                                                   " failed for Bench", "Machine batch failed",
+                                                   " failed for Bench", "Machine batch failed", "Machine snapshot failed",
                                                    "Feature callback failed",
                                                    "Machine unload failed", "Machine worker unavailable",
                                                    "NeoForge level tick failed")):
@@ -372,6 +376,10 @@ async def read_progress(console, args, native, *, sample_meters=False):
             if report[1] is None:
                 raise RuntimeError("Expected CalxForge machine counters before tick query percentiles")
             counters = dict(zip(COUNTERS, map(int, report.groups()), strict=True))
+            profile = await console.expect(PROFILE + "|P50:")
+            if profile[1] is None:
+                raise RuntimeError("Expected CalxForge profile counters before tick query percentiles")
+            counters.update(zip(PROFILE_COUNTERS, map(int, profile.groups()), strict=True))
         live = await console.expect(PERCENTILES)
     return int(clock[1]), reading, counters, live
 
@@ -379,7 +387,7 @@ async def read_progress(console, args, native, *, sample_meters=False):
 def counter_delta(before, after):
     delta = {key: after[key] - value for key, value in before.items()}
     if delta and (min(delta.values()) < 0 or not delta["machine_calls"] or not delta["machine_ticks"]):
-        raise RuntimeError(f"Invalid machine counter deltas: {delta}")
+        raise RuntimeError(f"Invalid tick query counter deltas: {delta}")
     return delta
 
 
@@ -505,24 +513,35 @@ async def trial(args, native):
             console = Console(server)
             try:
                 await console.expect(r'Done \(.*\)! For help', 240)
-                clients = [sys.executable, str(CLIENT.resolve()), "--port", str(port),
-                           "--data", str(root / "neoforge-data" if native else args.dist / "neoforge-data"),
-                           "--players", str(args.players), "--swing"]
+                clients = [sys.executable, str(CLIENT.resolve()), "--port", str(port), "--swing",
+                           "--data", str(root / "neoforge-data" if native else args.dist / "neoforge-data")]
                 if args.use_item:
                     clients.append("--use")
-                async with launch(clients, root) as group:
-                    ready = await asyncio.wait_for(group.stdout.readline(), 130)
-                    if ready.strip() != b"READY":
-                        raise RuntimeError(f"Clients did not join: {ready!r}")
+                async with AsyncExitStack() as stack:
+                    # Several readers keep up with broadcasts while a busy server sprints.
+                    groups = []
+                    for i in range(args.client_processes):
+                        start = args.players * i // args.client_processes
+                        end = args.players * (i + 1) // args.client_processes
+                        cmd = [*clients, "--offset", str(start), "--players", str(end - start)]
+                        groups.append(await stack.enter_async_context(launch(cmd, root)))
+                    for group in groups:
+                        ready = await asyncio.wait_for(group.stdout.readline(), 130)
+                        if ready.strip() != b"READY":
+                            raise RuntimeError(f"Clients did not join: {ready!r}")
                     await setup(console, args, native)
                     result = await measure(console, args, native)
-                    if group.returncode is not None:
-                        raise RuntimeError(f"Clients disconnected: {await group.stdout.read()!r}")
-                    group.terminate()
-                    output, _ = await asyncio.wait_for(group.communicate(), 10)
-                    if group.returncode or not output.startswith(b"SUMMARY "):
-                        raise RuntimeError(f"Clients failed: {output!r}")
-                    result["clients"] = json.loads(output.removeprefix(b"SUMMARY "))
+                    for group in groups:
+                        if group.returncode is not None:
+                            raise RuntimeError(f"Clients disconnected: {await group.stdout.read()!r}")
+                        group.terminate()
+                    activity = Counter()
+                    for group in groups:
+                        output, _ = await asyncio.wait_for(group.communicate(), 10)
+                        if group.returncode or not output.startswith(b"SUMMARY "):
+                            raise RuntimeError(f"Clients failed: {output!r}")
+                        activity.update(json.loads(output.removeprefix(b"SUMMARY ")))
+                    result["clients"] = dict(activity)
                 await console.stop()
                 if native and not console.worker_stopped:
                     raise RuntimeError("Missing confirmation of zero worker ticks and chunks")
@@ -537,6 +556,7 @@ async def main():
     parser.add_argument("--dist", type=Path, required=True)
     parser.add_argument("--neoforge", type=Path, required=True)
     parser.add_argument("--players", type=int, help="default: 32 with --factory, otherwise 16")
+    parser.add_argument("--client-processes", type=int, default=1, help="processes sharing the protocol clients")
     parser.add_argument("--groups", type=int, default=1, help="player groups spaced 256 blocks apart")
     parser.add_argument("--ticks", type=int, default=10000)
     parser.add_argument("--sprints", type=int, default=3)
@@ -553,6 +573,8 @@ async def main():
     args = parser.parse_args()
     if args.players is None:
         args.players = 32 if args.factory else 16
+    if not 1 <= args.client_processes <= args.players:
+        parser.error("Choose between one client process and one per player")
     if args.factory:
         try:
             args.factory = factory_config(args.factory)

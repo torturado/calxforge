@@ -30,6 +30,10 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
         public BlockState state() {
             return entity == null ? initialState : entity.getBlockState();
         }
+
+        public void blockUpdated() {
+            if (entity != null) MachineRuntime.blockUpdated(entity);
+        }
     }
 
     public record View(Map<BlockPos, Snapshot> blocks, Set<Long> chunks, Map<Long, Integer> heights, long gameTime,

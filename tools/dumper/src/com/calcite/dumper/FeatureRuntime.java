@@ -47,10 +47,37 @@ public final class FeatureRuntime implements InvocationHandler {
     private static final int MAX_CHANGES = 8192;
     private static final int MAX_BYTES = 1 << 20;
 
+    // Slot zero covers the whole batch. The remaining slots use the terrain wire opcodes.
+    // The "heights" counter counts requests for whole chunk maps.
+    private static final int BATCH = 0, CUBE = 1, BIOME = 2, HEIGHTMAP = 3;
+    private static final long[] totalCounts = new long[4];
+    private static final long[] totalNanos = new long[4];
+    private final long[] counts = new long[4];
+    private final long[] nanos = new long[4];
+
+    // Publish completed batches atomically without locking individual terrain reads.
+    private static synchronized void recordBatch(FeatureRuntime batch, long elapsed) {
+        batch.counts[BATCH] = 1;
+        batch.nanos[BATCH] = elapsed;
+        for (int i = 0; i < totalCounts.length; i++) {
+            totalCounts[i] += batch.counts[i];
+            totalNanos[i] += batch.nanos[i];
+        }
+    }
+
+    static synchronized void writeStats(FriendlyByteBuf out) {
+        for (int i = 0; i < totalCounts.length; i++) {
+            out.writeLong(totalCounts[i]);
+            out.writeLong(totalNanos[i]);
+        }
+    }
+
     /** BulkSectionAccess must bypass its chunk lookup only for this view. */
     public interface Region extends WorldGenLevel {
         LevelChunkSection section(BlockPos pos);
     }
+
+    private record HeightmapKey(int originX, Heightmap.Types type, int originZ) {}
 
     private final RegistryAccess registries;
     private final PalettedContainerFactory palettes;
@@ -59,6 +86,7 @@ public final class FeatureRuntime implements InvocationHandler {
     private final long seed;
     private final int cx, cz, minY, height, seaLevel;
     private final Map<BlockPos, BlockState[]> cubes = new HashMap<>();
+    private final Map<HeightmapKey, int[]> heightmaps = new HashMap<>();
     private final Map<SectionPos, LevelChunkSection> sections = new HashMap<>();
     private final Map<BlockPos, BlockState> changes = new LinkedHashMap<>();
 
@@ -81,6 +109,7 @@ public final class FeatureRuntime implements InvocationHandler {
 
     static void place(MinecraftServer server, FriendlyByteBuf in, FriendlyByteBuf out,
                       DataInputStream reads, DataOutputStream requests) throws IOException {
+        long started = System.nanoTime();
         var level = server.overworld();
         var batch = new FeatureRuntime(level, in, reads, requests);
         var view = (Region) Proxy.newProxyInstance(Region.class.getClassLoader(), new Class<?>[]{Region.class}, batch);
@@ -101,6 +130,7 @@ public final class FeatureRuntime implements InvocationHandler {
         }
         if (in.isReadable()) throw new IOException("Trailing bytes in feature request");
         batch.writeChanges(out);
+        recordBatch(batch, System.nanoTime() - started);
     }
 
     @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
@@ -127,8 +157,7 @@ public final class FeatureRuntime implements InvocationHandler {
             case "getHeight" -> {
                 if (method.getParameterCount() == 0) yield height;
                 if (args.length == 2) yield InvocationHandler.invokeDefault(proxy, method, args);
-                var type = (Heightmap.Types) args[0];
-                yield read(3, (int) args[1], type.ordinal(), (int) args[2], FriendlyByteBuf::readInt);
+                yield getHeight((Heightmap.Types) args[0], (int) args[1], (int) args[2]);
             }
             case "getBiome" -> args.length == 1 ? InvocationHandler.invokeDefault(proxy, method, args)
                     : biome((int) args[0], (int) args[1], (int) args[2]);
@@ -156,8 +185,16 @@ public final class FeatureRuntime implements InvocationHandler {
     }
 
     private Holder<Biome> biome(int x, int y, int z) {
-        var id = read(2, x, y, z, buf -> Identifier.parse(buf.readUtf()));
+        var id = read(BIOME, x, y, z, buf -> Identifier.parse(buf.readUtf()));
         return registries.lookupOrThrow(Registries.BIOME).getOrThrow(ResourceKey.create(Registries.BIOME, id));
+    }
+
+    private int getHeight(Heightmap.Types type, int x, int z) {
+        // Calcite applies the batch's edits only after all placements finish.
+        var key = new HeightmapKey(x & ~15, type, z & ~15);
+        var heights = heightmaps.computeIfAbsent(key, k ->
+                read(HEIGHTMAP, k.originX(), k.type().ordinal(), k.originZ(), FeatureRuntime::decodeHeightmap));
+        return heights[(x & 15) | ((z & 15) << 4)];
     }
 
     private BlockState state(BlockPos pos) {
@@ -169,7 +206,7 @@ public final class FeatureRuntime implements InvocationHandler {
     private BlockState original(BlockPos pos) {
         int x = pos.getX(), y = pos.getY(), z = pos.getZ();
         var base = new BlockPos(x & ~3, y & ~3, z & ~3);
-        var cube = cubes.computeIfAbsent(base, p -> read(1, p.getX(), p.getY(), p.getZ(), FeatureRuntime::decodeCube));
+        var cube = cubes.computeIfAbsent(base, p -> read(CUBE, p.getX(), p.getY(), p.getZ(), FeatureRuntime::decodeCube));
         return cube[(x & 3) | ((z & 3) << 2) | ((y & 3) << 4)];
     }
 
@@ -191,6 +228,7 @@ public final class FeatureRuntime implements InvocationHandler {
         if (!containsChunk(x >> 4, z >> 4)) {
             throw new UnsupportedOperationException("Read outside native region at " + x + ", " + z);
         }
+        long started = System.nanoTime();
         try {
             requests.writeByte(op);
             requests.writeInt(x);
@@ -205,6 +243,8 @@ public final class FeatureRuntime implements InvocationHandler {
             try {
                 T value = decode.apply(buf);
                 if (buf.isReadable()) throw new IOException("Trailing bytes in feature reply " + op);
+                nanos[op] += System.nanoTime() - started;
+                counts[op]++;
                 return value;
             } finally {
                 buf.release();
@@ -212,6 +252,12 @@ public final class FeatureRuntime implements InvocationHandler {
         } catch (IOException error) {
             throw new UncheckedIOException(error);
         }
+    }
+
+    private static int[] decodeHeightmap(FriendlyByteBuf buf) {
+        var heights = new int[16 * 16];
+        for (int i = 0; i < heights.length; i++) heights[i] = buf.readInt();
+        return heights;
     }
 
     private static BlockState[] decodeCube(FriendlyByteBuf buf) {

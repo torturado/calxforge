@@ -46,7 +46,6 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.common.util.FakePlayer;
-import net.neoforged.neoforge.event.EventHooks;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.ServerChatEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
@@ -185,27 +184,14 @@ final class ModRuntime {
         var out = new FriendlyByteBuf(Unpooled.buffer(256, 1048576));
         try {
             String event = in.readUtf(16);
-            if (NATIVE && event.equals("level_tick")) {
-                var dimension = ResourceKey.create(Registries.DIMENSION, Identifier.parse(in.readUtf()));
-                var world = server.getLevel(dimension);
-                long time = in.readLong();
-                boolean before = in.readBoolean();
-                boolean serverBoundary = in.readBoolean();
-                if (world == null || in.isReadable()) throw new IllegalArgumentException("Invalid level tick");
-                server.getWorldData().overworldData().setGameTime(time);
-                // Calcite owns the tick budget. Mods may run their handlers, but there is
-                // no spare Java simulation time for background level work.
-                if (before && serverBoundary) {
-                    MachineRuntime.withServer(server, time, () -> EventHooks.fireServerTickPre(() -> false, server));
-                }
-                MachineRuntime.withLevel(world, time, () -> {
-                    if (before) EventHooks.fireLevelTickPre(world, () -> false);
-                    else EventHooks.fireLevelTickPost(world, () -> false);
-                });
-                if (!before && serverBoundary) {
-                    MachineRuntime.withServer(server, time, () -> EventHooks.fireServerTickPost(() -> false, server));
-                }
-                return new byte[] {1};
+            if (NATIVE && event.equals("snapshot")) {
+                MachineRuntime.snapshot(server, in, out);
+                return ByteBufUtil.getBytes(out);
+            }
+            if (NATIVE && event.equals("feature_stats")) {
+                if (in.isReadable()) throw new IllegalArgumentException("Invalid feature statistics request");
+                FeatureRuntime.writeStats(out);
+                return ByteBufUtil.getBytes(out);
             }
             if (NATIVE && event.equals("machines")) {
                 MachineRuntime.tickBatch(server, in, out);

@@ -7,6 +7,7 @@ import protocol.wire.{DecodeError, Reader, Writer}
 import std.env.{variable}
 import std.net.{Event, Net}
 import std.time.{Instant}
+import world.chunk.{HEIGHTMAP_KINDS}
 import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.region.{Region}
@@ -37,9 +38,13 @@ fn query(r: mut Region, f: Facts, biomes: List<String>, data: own List<u8>) -> L
         let ok(b) = r.biome(x, y, z) else return none
         if b < 0 or usize.wrap(b) >= biomes.len() { return none }
         reply.string(biomes[usize.wrap(b)], 32767)
-    } else if op == 3 and y >= 0 and y <= 5 {
-        let ok(height) = r.get_height(f, y, x, z) else return none
-        reply.i32(height)
+    } else if op == 3 {
+        // The middle field selects the heightmap. Columns are ordered by z, then x.
+        if (x & 15) != 0 or (z & 15) != 0 or y < 0 or y >= HEIGHTMAP_KINDS { return none }
+        for i in 0..256 {
+            let ok(height) = r.get_height(f, y, x + (i & 15), z + (i >> 4)) else return none
+            reply.i32(height)
+        }
     } else {
         return none
     }
