@@ -48,7 +48,9 @@ We tested the extended Uton pack below over offline loopback with an unmodified 
 
 The client also rendered a summoned baby creeper from Mekanism Additions. The exporter read 11 custom entity types from the pack. Calcite accepted summons for the ten summonable types and rejected the remaining type.
 
-With [Skniro's Nether and End Ores](https://modrinth.com/mod/skniros-nether-end-ores/version/bdvnPSJi) added, a normal world with seed `12345` generated 2,520 mod blocks in the Nether and 756 in the End. Counts use the saved block palettes and indices of the 16 full chunks from (0, 0) through (3, 3) in each dimension. The build skipped 11 Mekanism placements with custom codecs.
+With [Skniro's Nether and End Ores](https://modrinth.com/mod/skniros-nether-end-ores/version/bdvnPSJi) added, a normal world with seed `12345` generated 2,520 mod blocks in the Nether and 756 in the End. Counts use the saved block palettes and indices of the 16 full chunks from (0, 0) through (3, 3) in each dimension.
+
+For custom Overworld ore features derived from `AbstractOreFeature`, Calcite submits a batch of placements to the original mod. The worker reads sections, biome and height data from Calcite on demand. Calcite applies the returned block changes during generation. Unsupported placements retain their seed index. The extended pack exported ten ore callbacks and skipped salt. In the same 16 Overworld chunks (`forceload add 0 0 63 63`, then `save-all flush`), this produced 3,437 Mekanism ore blocks against 3,459 on NeoForge, with 3,396 matching by ID and position. Osmium accounted for 663 versus 667, with 662 matches. Before the callbacks, the native world contained zero Mekanism ore in this area.
 
 ### Reproduce the native benchmarks
 

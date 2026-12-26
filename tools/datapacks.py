@@ -110,17 +110,28 @@ def extract_runtime_worldgen(dump, plugins):
     shared = next(iter(plugins.values()))
     blocks = {block["id"] for block in dump["blocks"]}
     skipped = set()
+    callbacks = set()
+    ores = set(worldgen.get("ores", []))
     for name, placed in worldgen["placed"].items():
         namespace, path = name.split(":")
         resource = f"data/{namespace}/worldgen/placed_feature/{path}.json"
-        if not (placed and native_worldgen(placed, blocks, dump["block_tags"])
-                and write_resource(plugins.get(namespace, shared), resource, placed)):
-            skipped.add(name)
-            print(f"[worldgen] Skipping unsupported placed feature {name}")
+        if not placed or not native_worldgen(placed, blocks, dump["block_tags"]):
+            if name in ores:
+                # Keep the registry slot and global feature index for the original callback.
+                placed = {"calxforge:callback": True}
+                callbacks.add(name)
+            else:
+                skipped.add(name)
+                print(f"[worldgen] Skipping unsupported placed feature {name}")
+                # The global feature index contributes to the random seed. Dropping
+                # this slot would move every subsequent deposit in the step.
+                placed = {"feature": {"type": "minecraft:no_op"}, "placement": []}
+        if not write_resource(plugins.get(namespace, shared), resource, placed):
+            raise ValueError(f"Invalid placed feature resource path for {name}")
 
     changed = 0
     for name, biome in worldgen["biomes"].items():
-        steps = [[key for key in step if key not in skipped] for step in biome["resolved_features"]]
+        steps = biome["resolved_features"]
         if steps == biome["features"]:
             continue
         resource = dict(biome, features=steps)
@@ -129,7 +140,8 @@ def extract_runtime_worldgen(dump, plugins):
         if not write_resource(shared, f"data/{namespace}/worldgen/biome/{path}.json", resource):
             raise ValueError(f"Invalid biome resource path for {name}")
         changed += 1
-    print(f"[worldgen] placed_features={len(worldgen['placed']) - len(skipped)} biomes={changed}")
+    print(f"[worldgen] placed_features={len(worldgen['placed']) - len(skipped)} "
+          f"callbacks={len(callbacks)} biomes={changed}")
 
 
 def extract_runtime_recipes(namespace, dump, plugin):

@@ -1,0 +1,137 @@
+/// A batch covers consecutive mod features in a single decoration step. The worker
+/// asks for small pieces of the current region and returns one set of section edits.
+module worldgen.feature_callbacks
+
+import nbt.tag.{Accounter}
+import protocol.wire.{DecodeError, Reader, Writer}
+import std.env.{variable}
+import std.net.{Event, Net}
+import std.time.{Instant}
+import worldgen.facts.{Facts}
+import worldgen.interval.{Thrown}
+import worldgen.region.{Region}
+
+fn query(r: mut Region, f: Facts, biomes: List<String>, data: own List<u8>) -> List<u8>? {
+    var request = Reader.new(data)
+    let ok(op) = request.u8() else return none
+    let ok(x) = request.i32() else return none
+    let ok(y) = request.i32() else return none
+    let ok(z) = request.i32() else return none
+    if request.left() != 0 or r.chunk_at(x, z) == none { return none }
+    var reply = Writer.new()
+    if op == 1 {
+        if (x & 3) != 0 or (y & 3) != 0 or (z & 3) != 0 { return none }
+        var palette = List<u32>()
+        var indices = List<u8>()
+        for i in 0..64 {
+            let ok(state) = r.state(f, x + (i & 3), y + (i >> 4), z + ((i >> 2) & 3)) else return none
+            var index = 0usize
+            while index < palette.len() and palette[index] != state { index += 1usize }
+            if index == palette.len() { palette.push(state) }
+            indices.push(u8.wrap(index))
+        }
+        reply.count(palette.len())
+        for state in palette { reply.nbt(f.codec.encode_full(state)) }
+        reply.raw(indices)
+    } else if op == 2 {
+        let ok(b) = r.biome(x, y, z) else return none
+        if b < 0 or usize.wrap(b) >= biomes.len() { return none }
+        reply.string(biomes[usize.wrap(b)], 32767)
+    } else if op == 3 and y >= 0 and y <= 5 {
+        let ok(height) = r.get_height(f, y, x, z) else return none
+        reply.i32(height)
+    } else {
+        return none
+    }
+    if reply.problem() != none { return none }
+    var frame = Writer.new()
+    frame.i32(i32.wrap(reply.len()))
+    frame.raw(reply.into_bytes())
+    return some(frame.into_bytes())
+}
+
+fn commit(r: mut Region, f: Facts, bytes: own List<u8>) ! DecodeError {
+    var reply = Reader.new(bytes)
+    if try reply.u8() != 0 { fail DecodeError { message: "Invalid feature reply" } }
+    let count = try reply.count(8192)
+    var edits = List<(i32, i32, i32, u32)>()
+    for _ in 0..count {
+        let x = try reply.i32()
+        let y = try reply.i32()
+        let z = try reply.i32()
+        let tag = try reply.nbt(Accounter.with_quota(1048576))
+        let ok(state) = f.codec.decode_full(tag) else fail DecodeError { message: "Unknown feature block" }
+        if not r.can_write(x, y, z) or r.outside(y) or f.has_block_entity(state) or f.codec.encode_full(state) != tag {
+            fail DecodeError { message: "Invalid feature write at {x}, {y}, {z}" }
+        }
+        edits.push((x, y, z, state))
+    }
+    if reply.left() != 0 { fail DecodeError { message: "Trailing feature data" } }
+    for (x, y, z, state) in edits { r.set_section(f, x, y, z, state) }
+}
+
+fn exchange(net: Net, r: mut Region, f: Facts, biomes: List<String>, data: List<u8>) ! DecodeError {
+    let socket = variable("CALXFORGE_SOCKET") else fail DecodeError { message: "Missing worker socket" }
+    let ok(conn) = net.connect_local("{socket}.features") else fail DecodeError { message: "Feature worker unavailable" }
+    var frame = Writer.new()
+    frame.i32(i32.wrap(data.len()))
+    frame.raw(data)
+    net.write(conn, frame.into_bytes())
+    var events = List<Event>()
+    var bytes = List<u8>()
+    let start = unsafe { Instant.now() }
+    loop {
+        let elapsed = unsafe { Instant.now() }.nanos_since(start) / 1000000
+        if elapsed >= 10000 { fail DecodeError { message: "Feature worker timed out" } }
+        net.poll(i64.wrap(10000 - elapsed), mut events)
+        for event in events {
+            match event {
+                Event.Received(_) => {
+                    _ = net.read(conn, mut bytes)
+                    if bytes.len() > 1048577 { fail DecodeError { message: "Oversized feature result" } }
+                    // The worker waits for each answer. A zero opcode starts the
+                    // final edit list, delimited by EOF like an ordinary mod call.
+                    if bytes.len() >= 13 and bytes[0] != 0 {
+                        let reply = query(mut r, f, biomes, bytes) else fail DecodeError { message: "Invalid region query" }
+                        bytes = List<u8>()
+                        net.write(conn, reply)
+                    }
+                },
+                Event.Closed(_) => {
+                    try commit(mut r, f, bytes)
+                    return
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+pub fn place_batch(r: mut Region, f: Facts, biomes: List<String>, batch: mut List<(String, i64)>) ! Thrown {
+    if batch.is_empty() { return }
+    var w = Writer.new()
+    w.i64(r.seed)
+    w.i32(r.cx)
+    w.i32(r.cz)
+    w.i32(r.min_y)
+    w.i32(r.height)
+    w.i32(r.sea_level)
+    w.count(batch.len())
+    for (id, seed) in batch {
+        w.string(id, 32767)
+        w.i64(seed)
+    }
+    if w.problem() != none or w.len() > 1048576 {
+        fail Thrown { exception: "IOException", message: "Invalid feature batch" }
+    }
+    let ok(net) = Net.new() else fail Thrown { exception: "IOException", message: "Cannot create feature socket" }
+    let problem: String? = match exchange(net, mut r, f, biomes, w.into_bytes()) {
+        ok => none,
+        err(e) => some(e.message.copy()),
+    }
+    net.free()
+    if let message = problem {
+        fail Thrown { exception: "IOException", message: "Feature callback at chunk {r.cx}, {r.cz}: {message}" }
+    }
+    batch.clear()
+}

@@ -13,12 +13,16 @@ import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.FallbackResourceManager;
+import net.minecraft.tags.BiomeTags;
+import net.minecraft.world.level.levelgen.feature.AbstractOreFeature;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 final class WorldgenDumper {
     static void exportRuntime(ServerStartedEvent event, Map<String, Object> output) throws IOException {
@@ -36,11 +40,15 @@ final class WorldgenDumper {
         var vanillaPlacements = placedFiles.listMatchingResources(vanilla);
         var placed = new TreeMap<String, JsonElement>();
         var biomes = new TreeMap<String, JsonObject>();
-        for (var entry : registries.lookupOrThrow(Registries.BIOME).entrySet()) {
+        var ores = new TreeSet<String>();
+        var outsideOverworld = new HashSet<String>();
+        var registry = registries.lookupOrThrow(Registries.BIOME);
+        for (var entry : registry.entrySet()) {
             var id = entry.getKey().identifier();
             if (!id.getNamespace().equals("minecraft")) continue;
             var resource = vanilla.getResource(biomeFiles.idToFile(id));
             if (resource.isEmpty()) continue;
+            boolean overworld = registry.getOrThrow(entry.getKey()).is(BiomeTags.IS_OVERWORLD);
             var biome = JsonParser.parseString(resource.get().readAllAsString()).getAsJsonObject();
             var steps = new JsonArray();
             // Read the live settings after every biome modifier, including removals and
@@ -53,8 +61,9 @@ final class WorldgenDumper {
                     var feature = key.get().identifier();
                     String name = feature.toString();
                     if (!vanillaPlacements.containsKey(placedFiles.idToFile(feature))) {
-                        var data = placed.computeIfAbsent(name, ignored -> encode(ops, name, holder.value()));
-                        if (data.isJsonNull()) continue;
+                        if (!overworld) outsideOverworld.add(name);
+                        if (holder.value().feature().value() instanceof AbstractOreFeature) ores.add(name);
+                        placed.computeIfAbsent(name, ignored -> encode(ops, name, holder.value()));
                     }
                     ids.add(name);
                 }
@@ -65,7 +74,8 @@ final class WorldgenDumper {
                 biomes.put(id.toString(), biome);
             }
         }
-        if (!biomes.isEmpty()) output.put("worldgen", Map.of("biomes", biomes, "placed", placed));
+        ores.removeAll(outsideOverworld);
+        if (!biomes.isEmpty()) output.put("worldgen", Map.of("biomes", biomes, "placed", placed, "ores", ores));
     }
 
     private static JsonElement encode(RegistryOps<JsonElement> ops, String name, PlacedFeature feature) {

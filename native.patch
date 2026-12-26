@@ -1,3 +1,116 @@
+--- a/src/worldgen/features.calx
++++ b/src/worldgen/features.calx
+@@ -26,6 +26,7 @@
+ import worldgen.end.{EndGateway, EndSpikes, place_chorus_plant, place_end_gateway, place_end_island, place_end_platform, place_end_podium, place_end_spikes, place_void_start_platform, read_end_gateway, read_end_podium, read_end_spikes}
+ import worldgen.facts.{BlockSet, DOWN, EAST, EMPTY_FLUID, FULL, Facts, NORTH, SOUTH, UP, WATER_FLUID, WEST, air_flag, clockwise, direction_name, direction_named, fluid_source_flag, horizontal, opposite, replaceable_flag, solid_flag, step_x, step_y, step_z}
+ import worldgen.interval.{Thrown}
++import worldgen.feature_callbacks.{place_batch}
+ import worldgen.multiface.{multiface_state, shuffle, spread_from_face}
+ import worldgen.nether.{Delta, HugeFungus, NeighborSpread, ReplaceBlobs, SteppedColumns, place_delta, place_huge_fungus, place_neighbor_spread, place_replace_blobs, place_stepped_columns, read_delta, read_huge_fungus, read_neighbor_spread, read_replace_blobs, read_stepped_columns}
+ import worldgen.noise.{Noise}
+@@ -524,6 +525,7 @@
+
+ /// A placed feature: its feature, by index, and its placement.
+ pub struct Placed {
++    pub callback: bool = false
+     pub feature: usize
+     pub placement: List<Modifier>
+     pub flat: Shared<FlatPlacement>? = none
+@@ -588,7 +590,14 @@
+                 return i
+             }
+             let json = try data_json(zip, id.copy(), "placed_feature")
+-            let i = try self.read_placed_direct(zip, facts, rd, json)
++            let i = if try optional_bool_field(try map_of(json), "calxforge:callback", false) {
++                // A top-level callback occupies its original slot in the biome's sorted step.
++                self.features.push(Feature.NoOp)
++                self.placed.push(Placed { feature: self.features.len() - 1, placement: [], callback: true })
++                self.placed.len() - 1
++            } else {
++                try self.read_placed_direct(zip, facts, rd, json)
++            }
+             self.placed[i].id = some(id.copy())
+             let gk = "ResourceKey[minecraft:worldgen/placed_feature / {id}]"
+             var gkb = List<u8>()
+@@ -1355,6 +1364,7 @@
+
+ /// The order `FeatureSorter` gives each step's features, and the features each biome lists.
+ pub struct Decoration {
++    biome_ids: List<String> = []
+     /// Each step's features, by index into the catalog's placed features, in the order of their
+     /// global indexes.
+     pub steps: List<List<usize>>
+@@ -1537,6 +1547,7 @@
+     // the biomes narrowed to those it needs, each left out where the rest still have one, again
+     // till none more can be, which it throws, `names` naming each biome by its ID (CAL-1102).
+     fn sort(mut self, names: List<String>) {
++        self.biome_ids = names.copy()
+         if let (steps, index) = self.sorted(self.possible) {
+             self.steps = steps
+             self.index = index
+@@ -1975,6 +1986,22 @@
+         self.random.set_feature_seed(self.seed, index, step)
+     }
+
++    fn queue_callback(self, g: Gen, r: mut Region, pending: mut List<(String, i64)>, p: usize, index: i32, step: i32) -> bool ! Thrown {
++        if g.catalog.value.placed[p].callback {
++            let seed = if let k = self.keyed {
++                k.feature(self.chunk_x, self.chunk_z, step, index)
++            } else {
++                self.seed + i64(index) + i64(10000 * step)
++            }
++            pending.push((g.catalog.value.placed[p].id!.copy(), seed))
++            return true
++        }
++        if not pending.is_empty() {
++            try place_batch(mut r, g.env.facts, g.decoration.value.biome_ids, mut pending)
++        }
++        return false
++    }
++
+     /// The step's features of the biomes present, in the order of their global indexes, each
+     /// from its own seed.
+     pub fn features(mut self, g: Gen, r: mut Region, step: i32) ! Thrown {
+@@ -1990,6 +2017,7 @@
+         let ox = r.cx << 4
+         let oz = r.cz << 4
+         let oy = r.min_y
++        var callbacks = List<(String, i64)>()
+         if n_step <= 512usize {
+             var bits: [u64; 8] = [0u64; 8]
+             if s < d_sh.value.step_bits.len() and not d_sh.value.step_bits[s].is_empty() {
+@@ -2033,6 +2061,7 @@
+                     word = word & (word - 1u64)
+                     let gi = (w << 6) | tz
+                     let placed = d_sh.value.steps[s][gi]
++                    if try self.queue_callback(g, mut r, mut callbacks, placed, i32.wrap(gi), step) { continue }
+                     r.generating_key_ptr = unsafe { (g.catalog.value.placed[placed].generating_key_bytes.as_ptr()).addr() }
+                     r.generating_key_len = g.catalog.value.placed[placed].generating_key_bytes.len()
+                     var can_skip = single_zoom_skip
+@@ -2058,6 +2087,7 @@
+                     }
+                 }
+             }
++            try place_batch(mut r, g.env.facts, d_sh.value.biome_ids, mut callbacks)
+             r.c_biome_skip = false
+             r.generating_key_ptr = 0usize
+             r.generating_key_len = 0usize
+@@ -2087,6 +2117,7 @@
+                 continue
+             }
+             let placed = d_sh.value.steps[s][gi]
++            if try self.queue_callback(g, mut r, mut callbacks, placed, i32.wrap(gi), step) { continue }
+             // `setCurrentlyGenerating`, its registry key, which a write past the region's chunks
+             // names (CAL-706).
+             r.generating_key_ptr = unsafe { (g.catalog.value.placed[placed].generating_key_bytes.as_ptr()).addr() }
+@@ -2113,6 +2144,7 @@
+                 },
+             }
+         }
++        try place_batch(mut r, g.env.facts, d_sh.value.biome_ids, mut callbacks)
+         r.c_biome_skip = false
+         r.generating_key_ptr = 0usize
+         r.generating_key_len = 0usize
 --- a/src/server/level.calx
 +++ b/src/server/level.calx
 @@ -101,6 +101,7 @@

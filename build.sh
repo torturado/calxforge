@@ -145,6 +145,7 @@ fetch_calcite
         patch --batch -p1 < "$root/runtime.patch"
         if [[ $mode == native ]]; then
             cp "$root/tools/machines.calx" src/server/
+            cp "$root/tools/feature_callbacks.calx" src/worldgen/
             patch --batch -p1 < "$root/native.patch"
         fi
     fi

@@ -61,6 +61,7 @@ final class ModRuntime {
     private final Path socket;
     private final Map<UUID, Player> players = new HashMap<>();
     private ServerSocketChannel listener;
+    private FeatureBridge features;
     private CommandDispatcher<CommandSourceStack> commands;
     private Set<String> vanilla;
 
@@ -82,6 +83,7 @@ final class ModRuntime {
         if (!NATIVE) server.getConnection().stopTcpServerListener();
         try {
             BlobDumper.export(event);
+            if (NATIVE) features = new FeatureBridge(server, socket);
             listener = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
             listener.bind(UnixDomainSocketAddress.of(socket));
         } catch (IOException | ReflectiveOperationException e) {
@@ -100,6 +102,7 @@ final class ModRuntime {
         if (listener != null) {
             try {
                 listener.close();
+                if (features != null) features.close();
             } catch (IOException e) {
                 LOG.warn("Cannot close CalxForge listener", e);
             }

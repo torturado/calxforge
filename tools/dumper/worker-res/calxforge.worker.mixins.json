@@ -4,6 +4,7 @@
   "package": "com.calcite.dumper.worker",
   "server": [
     "BlockLevelMixin",
+    "FeatureSectionMixin",
     "MachineServerLevelMixin",
     "MenuPlayerMixin",
     "WorkerManagementMixin",
