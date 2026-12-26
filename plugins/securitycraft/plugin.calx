@@ -1,0 +1,1788 @@
+/// SecurityCraft v1.10.2.1-beta1 server plugin for Calcite 26.4.1.
+/// Uses the generated registry order and stores private lock data in Calcite KV.
+module plugin
+
+import blocks.{
+    build_state_str, bytes_to_hex, canonical_pos, container_size, container_title, is_reinforced_container, cos_deg, format_uuid,
+    hash_salted_passcode, is_openable_door, is_ownable_block, is_passcode_block,
+    is_powered_switch, is_protected_container, is_reinforced_entrance, is_scanner_block,
+    is_two_block_door, item_for_block, reinforced_id_for_vanilla, sin_deg, state_block_id,
+    state_prop, state_props, state_with_prop, vanilla_id_for_reinforced,
+}
+import calcite.{
+    AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BLOCK_UPDATE_KNOWN_SHAPE, BLOCK_UPDATE_SUPPRESS_DROPS, BlockPos, BlockUseCall,
+    CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_LIVE, CALL_KIND_MESSAGE,
+    EVENT_BLOCK_PLACED, EVENT_PLAYER_BREAK_CHECK, EVENT_VIRTUAL_MENU, GAME_MODE_CREATIVE,
+    GlobalCtx, HAND_MAIN, Inventory, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_LEVEL_TICK,
+    EntityInteractCall, LIVE_CALL_ITEM_USE, LIVE_CALL_TICK_END, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PLAYER_LEAVE, LiveMenuCall,
+    LIVE_CALL_PAYLOAD, LIVE_CALL_START, LIVE_CALL_USE_BLOCK, LIVE_CLIP_FLUID_NONE,
+    LIVE_CLIP_OUTLINE, LIVE_UPDATE_NEIGHBORS, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LiveCtx, LivePlayer, Player,
+    PRIORITY_NORMAL, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, REGISTRY_MENU,
+    REGISTRY_SOUND_EVENT, RegionCtx, RegistryEntry, SOUND_CATEGORY_BLOCK, Vec3,
+    VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED, World,
+    TASK_OWNER_PLAYER, CALL_KIND_TASK, GAME_MODE_SPECTATOR, STATUS_BAD_LAYOUT,
+}
+import calcite.abi
+import calcite.kit.{CommandInput, Event, Source, arg_spec, command_spec, from_bytes, input_of, to_bytes}
+import common.{WireWriter, register_definitions}
+import gen.tables.{DEFINITIONS}
+import packets.{
+    CH_ADVANCED_OPEN, CH_GHOST_SLOT, advanced_screen, ghost_slot, CH_CHECK_PASSCODE, CH_OPEN_SCREEN, CH_SET_LIST_MODULE_DATA, CH_SET_PASSCODE,
+    CH_SYNC_BLOCK_REINFORCER, CH_TOGGLE_OPTION, SCREEN_CHANGE_PASSCODE, SCREEN_CHECK_PASSCODE, SCREEN_SET_PASSCODE,
+    decode_list_module_data, decode_passcode_packet, decode_sync_reinforcer, decode_toggle_option,
+    encode_open_screen_pos,
+}
+import std.bytes.{put_u32_le, u32_le, u64_le}
+import std.nbt.{Tag, parse_snbt}
+import store.{
+    BlockRecord, track_container, block_key, release_container, container_busy, delete_block_record,
+    delete_container_items, load_block_record, load_container_items, load_last_target,
+    tracked_container, owner_be_nbt, save_block_record, save_container_items,
+    save_last_target,
+}
+
+const OPEN_CONTAINER: u32 = 1
+const KEYPAD_PULSE_TICKS: i64 = 60
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    return match on_load(GlobalCtx { token: token }) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn on_load(ctx: GlobalCtx) ! AbiError {
+    // 1. Register all 1,607 SecurityCraft entries in generated order.
+    var bytes = List<u8>()
+    bytes.reserve(DEFINITIONS.len())
+    for b in DEFINITIONS { bytes.push(b) }
+    _ = try register_definitions(ctx, try wire_definitions(bytes))
+
+    // 2. Register SecurityCraft Play custom payload channels.
+    let play_mask = 1u32 << PROTOCOL_STATE_PLAY
+    try ctx.channel_register(String(CH_ADVANCED_OPEN), play_mask)
+    try ctx.channel_register(String(CH_GHOST_SLOT), play_mask)
+    try ctx.channel_register(String(CH_OPEN_SCREEN), play_mask)
+    try ctx.channel_register(String(CH_SET_PASSCODE), play_mask)
+    try ctx.channel_register(String(CH_CHECK_PASSCODE), play_mask)
+    try ctx.channel_register(String(CH_SET_LIST_MODULE_DATA), play_mask)
+    try ctx.channel_register(String(CH_TOGGLE_OPTION), play_mask)
+    try ctx.channel_register(String(CH_SYNC_BLOCK_REINFORCER), play_mask)
+
+    // 3. Subscribe to core lifecycle & protection events.
+    _ = try ctx.event_subscribe(EVENT_BLOCK_PLACED, PRIORITY_NORMAL)
+    _ = try ctx.event_subscribe(EVENT_PLAYER_BREAK_CHECK, PRIORITY_NORMAL)
+    _ = try ctx.event_subscribe(EVENT_VIRTUAL_MENU, PRIORITY_NORMAL)
+
+    // 4. Register `/sc` management commands in `live` scope.
+    let word_player = arg_spec("player", String("word"), LinkedMap<String, Tag>(), false)
+    let int_x = arg_spec("x", String("integer"), LinkedMap<String, Tag>(), false)
+    let int_y = arg_spec("y", String("integer"), LinkedMap<String, Tag>(), false)
+    let int_z = arg_spec("z", String("integer"), LinkedMap<String, Tag>(), false)
+
+    _ = try ctx.command_register(command_spec([String("sc"), String("info")], [], -1, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("sc"), String("allow")], [word_player.copy()], -1, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("sc"), String("unallow")], [word_player.copy()], -1, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("sc"), String("deny")], [word_player.copy()], -1, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("sc"), String("undeny")], [word_player.copy()], -1, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("sc"), String("clearpasscode")], [], -1, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("sc"), String("owner")], [word_player.copy()], -1, String(), "live"))
+    _ = try ctx.command_register(command_spec([String("sc"), String("ownerpos")], [int_x.copy(), int_y.copy(), int_z.copy(), word_player.copy()], -1, String(), "live"))
+
+    if let err(_) = ctx.log(LOG_LEVEL_INFO, String("SecurityCraft 1.10.2 loaded (channels, ownership, passcodes, tools, /sc)")) {}
+}
+
+// Keep the generator's exact entry order. Its substring check treats TrapDoorBlock as
+// DoorBlock, and its generic NBT codec does not match ListModuleData.STREAM_CODEC.
+fn wire_definitions(source: List<u8>) -> List<u8> ! AbiError {
+    var bytes = List<u8>()
+    bytes.reserve(source.len() + 256)
+    var at = 0usize
+    while at < source.len() {
+        let start = at
+        at += 1 + usize(source[at])
+        let end = at + 1 + usize(source[at])
+        let name = String.from_utf8(source[at + 1..end].copy()) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        let size = usize(u32_le(source, end))
+        at = end + 4 + size
+        if name != "securitycraft:list_module_data" and not name.ends_with("_trapdoor") {
+            bytes.extend(source[start..at])
+            continue
+        }
+        let Tag.Compound(original) = try from_bytes(source[end + 4..at]) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        var def = original
+        if name == "securitycraft:list_module_data" {
+            let ok(codec) = parse_snbt(String(#"{type:"record",fields:[{name:"players",type:{type:"list",of:"string"}},{name:"teams",type:{type:"list",of:"string"}},{name:"affect_everyone",type:"bool"}]}"#)) else fail AbiError { code: STATUS_BAD_LAYOUT }
+            def.insert(String("codec"), codec)
+        } else if def.contains(String("template")) {
+            def.insert(String("template"), Tag.String("minecraft:iron_trapdoor"))
+            def.insert(String("door"), Tag.String("trapdoor"))
+        }
+        let payload = to_bytes(Tag.Compound(def))
+        bytes.extend(source[start..end])
+        put_u32_le(mut bytes, u32.wrap(payload.len()))
+        bytes.extend(payload)
+    }
+    return bytes
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    if kind == CALL_KIND_LIVE or kind == CALL_KIND_COMMAND {
+        return abi.live_call(token, kind, target, input_len, create_live)
+    }
+    if kind == CALL_KIND_TASK and target == u64(OPEN_CONTAINER) {
+        let ctx = RegionCtx { token: token }
+        if let err(e) = open_container_task(ctx) {
+            if let err(_) = ctx.log(LOG_LEVEL_ERROR, "Opening protected inventory failed: {e.name()}") {}
+            return e.code
+        }
+        return 0
+    }
+    if kind == CALL_KIND_EVENT {
+        return handle_event(RegionCtx { token: token }, u32.wrap(target & 0xFFFFFFFFu64), input_len)
+    }
+    if kind == CALL_KIND_MESSAGE {
+        // Play custom payloads are processed synchronously in LIVE_CALL_PAYLOAD on the server thread.
+        return 0
+    }
+    return 0
+}
+
+// =================================================================================================
+// Region Event Handlers (`EVENT_BLOCK_PLACED`, `EVENT_PLAYER_BREAK_CHECK`,
+// `EVENT_VIRTUAL_MENU`)
+// =================================================================================================
+
+fn handle_event(ctx: RegionCtx, event_id: u32, input_len: u32) -> i32 {
+    var raw = List<u8>()
+    if input_len > 0 {
+        let n = abi.invocation_input(ctx.token, mut raw)
+        if n < 0 { return n }
+    }
+    let ev = match Event.read(event_id, raw) {
+        ok(e) => e,
+        err(_) => return 0,
+    }
+    if let err(e) = dispatch_event(ctx, event_id, ev) {
+        if event_id == EVENT_PLAYER_BREAK_CHECK { if let err(_) = Event.cancel(ctx, true) {} }
+        if let err(_) = ctx.log(LOG_LEVEL_ERROR, "event {event_id} failed: {e.name()}") {}
+    }
+    return 0
+}
+
+fn dispatch_event(ctx: RegionCtx, event_id: u32, ev: Event) ! AbiError {
+    if event_id == EVENT_BLOCK_PLACED {
+        try on_block_placed(ctx, ev)
+    } else if event_id == EVENT_PLAYER_BREAK_CHECK {
+        try on_break_check(ctx, ev)
+    } else if event_id == EVENT_VIRTUAL_MENU {
+        try on_virtual_menu(ctx, ev)
+    }
+}
+
+fn on_block_placed(ctx: RegionCtx, ev: Event) ! AbiError {
+    let player = ev.player("player") else return
+    let world_raw = ev.get<u64>("world") else return
+    let pos = ev.get<BlockPos>("pos") else return
+    let state = ev.get<u32>("state") else return
+    let world = World { raw: world_raw }
+
+    let state_str = try ctx.block_state_name(state)
+    let block_id = state_block_id(state_str.copy())
+    if not is_ownable_block(block_id.copy()) { return }
+
+    let uuid = try ctx.player_uuid(player)
+    let uuid_str = format_uuid(uuid)
+    let name = try ctx.player_name(player)
+    let wname = try ctx.world_name(world)
+    let canon = canonical_pos(block_id.copy(), state_str, pos)
+    let bkey = block_key(wname.copy(), canon)
+
+    let rec = BlockRecord {
+        owner_uuid: uuid_str.copy(),
+        owner_name: name.copy(),
+        block_id: block_id.copy(),
+    }
+    try save_block_record(ctx.token, bkey, rec.copy())
+    try save_last_target(ctx.token, uuid_str, wname, canon)
+
+    // Sync Owner NBT to BlockEntity (and both halves for two-block doors).
+    let be_bytes = owner_be_nbt(rec, LinkedMap<String, Tag>())
+    if let err(_) = ctx.block_entity_nbt_merge(world, canon, be_bytes.copy()) {}
+    if is_two_block_door(block_id) {
+        let upper = BlockPos { x: canon.x, y: canon.y + 1, z: canon.z }
+        if let err(_) = ctx.block_entity_nbt_merge(world, upper, be_bytes) {}
+    }
+}
+
+fn send_msg_region(ctx: RegionCtx, player: Player, text: String, overlay: bool = false) {
+    let payload = match ctx.text_parse(text.copy()) {
+        ok(b) => b,
+        err(_) => to_bytes(Tag.String(text.copy())),
+    }
+    if let err(_) = ctx.player_send(player, payload, overlay) {}
+}
+
+// Direct attacks and the remover use the same checked live path. Secondary mining must
+// never bypass it, as the host cannot return our virtual contents or remove the other half.
+fn on_break_check(ctx: RegionCtx, ev: Event) ! AbiError {
+    let state = ev.get<u32>("state") else return
+    if is_ownable_block(state_block_id(try ctx.block_state_name(state))) {
+        try Event.cancel(ctx, true)
+    }
+}
+
+fn on_virtual_menu(ctx: RegionCtx, ev: Event) ! AbiError {
+    let phase = ev.get<u32>("phase") ?? 99u32
+    let view = ev.get<i64>("view") else return
+    let bkey = try tracked_container(ctx.token, view) else return
+    if phase == VIRTUAL_MENU_PHASE_CLICK or phase == VIRTUAL_MENU_PHASE_CLOSED {
+        if let raw = ev.get<u64>("inventory") {
+            let inv = Inventory { raw: raw }
+            let size = ev.get<i32>("size") else fail AbiError { code: STATUS_BAD_LAYOUT }
+            if size <= 0 or size > 54 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+            var slots = LinkedMap<u32, List<u8>>()
+            for i in 0u32..u32.wrap(size) {
+                let item = try ctx.inventory_get(inv, i)
+                if not item.is_empty() { slots.insert(i, item) }
+            }
+            try save_container_items(ctx.token, bkey, slots)
+        }
+    }
+    if phase == VIRTUAL_MENU_PHASE_CLOSED or phase == VIRTUAL_MENU_PHASE_REJECTED {
+        try release_container(ctx.token, view, bkey)
+    }
+}
+
+// =================================================================================================
+// Live Instance (`LIVE_CALL_PAYLOAD`, `LIVE_CALL_USE_BLOCK`, `LIVE_CALL_ATTACK_BLOCK`,
+// `LIVE_CALL_LEVEL_TICK`, `/sc` commands)
+// =================================================================================================
+
+struct ActivePulse {
+    world: u64
+    pos: BlockPos
+    expires_tick: i64
+}
+
+struct ScannerMenu {
+    world: World
+    pos: BlockPos
+    window: u32
+}
+
+struct SecurityCraftLive {
+    pending_scanners: List<(u64, i64)> = []
+    check_after: Map<u64, i64> = Map<u64, i64>()
+    scanners: Map<u64, ScannerMenu> = Map<u64, ScannerMenu>()
+    active_pulses: List<ActivePulse> = []
+}
+
+fn create_live() -> dyn abi.LiveInstance {
+    return SecurityCraftLive {}
+}
+
+impl abi.LiveInstance for SecurityCraftLive {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        let c = LiveCtx { token: ctx }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        if kind == CALL_KIND_COMMAND {
+            if let err(e) = handle_command(c, input) {
+                if let err(_) = c.log(LOG_LEVEL_ERROR, "command failed: {e.name()}") {}
+            }
+            return 0
+        }
+        if kind == CALL_KIND_LIVE {
+            let what = u32.wrap(target)
+            match self.handle_live(c, what, input) {
+                ok(ans) => {
+                    if ans != 0u8 {
+                        return abi.invocation_output(ctx, [ans])
+                    }
+                },
+                err(e) => {
+                    if let err(_) = c.log(LOG_LEVEL_ERROR, "live call {what} failed: {e.name()}") {}
+                    if what == LIVE_CALL_USE_BLOCK or what == LIVE_CALL_ATTACK_BLOCK {
+                        return abi.invocation_output(ctx, [1u8])
+                    }
+                },
+            }
+        }
+        return 0
+    }
+}
+
+impl SecurityCraftLive {
+    fn handle_live(mut self, c: LiveCtx, what: u32, input: List<u8>) -> u8 ! AbiError {
+        if what == LIVE_CALL_START {
+            self.active_pulses.clear()
+            return 0u8
+        }
+        if what == LIVE_CALL_TICK_END and not self.pending_scanners.is_empty() {
+            let now = try c.server_tick()
+            var waiting = List<(u64, i64)>()
+            for (raw, due) in self.pending_scanners {
+                let menu = self.scanners.find(raw) else continue
+                if now < due {
+                    waiting.push((raw, due))
+                    continue
+                }
+                try refresh_scanner(c, Player { raw: raw }, menu)
+            }
+            self.pending_scanners = waiting
+        }
+        if what == LIVE_CALL_ITEM_USE {
+            let use = EntityInteractCall.decode(input) else return 0u8
+            return try open_reinforcer(c, Player { raw: use.player }, use.hand)
+        }
+        if what == LIVE_CALL_MENU_CLOSE {
+            let menu = LiveMenuCall.decode(input) else return 0u8
+            if let current = self.scanners.find(menu.player) {
+                if current.window == menu.window { _ = self.scanners.remove(menu.player) }
+            }
+        }
+        if what == LIVE_CALL_PLAYER_LEAVE and input.len() == 8 {
+            _ = self.scanners.remove(u64_le(input, 0))
+            _ = self.check_after.remove(u64_le(input, 0))
+        }
+        if what == LIVE_CALL_PAYLOAD {
+            try self.on_payload(c, input)
+            return 0u8
+        }
+        if what == LIVE_CALL_USE_BLOCK {
+            return try self.on_use_block(c, input)
+        }
+        if what == LIVE_CALL_ATTACK_BLOCK {
+            return try on_attack_block(c, input)
+        }
+        if what == LIVE_CALL_LEVEL_TICK {
+            try self.on_level_tick(c, input)
+            return 0u8
+        }
+        return 0u8
+    }
+
+
+    fn on_level_tick(mut self, c: LiveCtx, input: List<u8>) ! AbiError {
+        if self.active_pulses.is_empty() or input.len() < 8 { return }
+        let world_raw = u64_le(input, 0)
+        let now = try c.server_tick()
+        var kept = List<ActivePulse>()
+        for pulse in self.active_pulses {
+            if pulse.world == world_raw and now >= pulse.expires_tick {
+                let w = World { raw: pulse.world }
+                if let ok(st) = c.live_block_get(w, pulse.pos.x, pulse.pos.y, pulse.pos.z) {
+                    if let ok(sname) = c.block_state_name(st) {
+                        let bid = state_block_id(sname.copy())
+                        if is_powered_switch(bid) and state_prop(sname.copy(), "powered") == some(String("true")) {
+                            let next_str = state_with_prop(sname, "powered", "false")
+                            if let ok(next_st) = c.block_state_resolve(next_str) {
+                                _ = try c.live_block_set(w, pulse.pos.x, pulse.pos.y, pulse.pos.z, next_st, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+                                if let err(_) = c.live_block_update(w, pulse.pos.x, pulse.pos.y, pulse.pos.z, LIVE_UPDATE_NEIGHBORS, 0u32, next_st) {}
+                            }
+                        }
+                    }
+                }
+            } else {
+                kept.push(pulse)
+            }
+        }
+        self.active_pulses = kept
+    }
+
+
+    fn on_use_block(mut self, c: LiveCtx, input: List<u8>) -> u8 ! AbiError {
+        let u = BlockUseCall.decode(input) else return 0u8
+        let world = World { raw: u.world }
+        let player = Player { raw: u.player }
+        let pos = BlockPos { x: u.x, y: u.y, z: u.z }
+        let lp = try c.live_player(player)
+
+        let slot = if u.hand == HAND_MAIN { lp.selected } else { 40u32 }
+        let held_bytes = try c.live_player_stack(player, slot)
+        let held_item = live_stack_item_id(c, held_bytes.copy()) ?? String()
+
+        let state_str = try c.block_state_name(u.state)
+        let block_id = state_block_id(state_str.copy())
+        let ownable = is_ownable_block(block_id.copy())
+        let protected_use = is_passcode_block(block_id) or is_scanner_block(block_id) or
+            is_reinforced_entrance(block_id) or is_reinforced_container(block_id) or
+            block_id == "securitycraft:inventory_scanner"
+        // Consume unsupported interactions on locks so their vanilla templates cannot act.
+        let fallback = if protected_use { 1u8 } else { 0u8 }
+        if lp.game_mode == GAME_MODE_SPECTATOR { return fallback }
+        let canon = canonical_pos(block_id.copy(), state_str.copy(), pos)
+        let wname = try c.world_name(world)
+        let bkey = block_key(wname.copy(), canon)
+        let uuid_str = format_uuid(try c.player_uuid(player))
+        let pname = try c.player_name(player)
+
+        if ownable and u.hand == HAND_MAIN {
+            try save_last_target(c.token, uuid_str.copy(), wname.copy(), canon)
+        }
+
+        // 1. Universal Block Remover
+        if held_item == "securitycraft:universal_block_remover" {
+            if ownable {
+                try remove_owned_block(c, player, world, canon, block_id, bkey, uuid_str, pname, lp.game_mode, slot, held_bytes, true)
+                return 1u8
+            }
+            return fallback
+        }
+
+        // 2. Universal Owner Changer
+        if held_item == "securitycraft:universal_owner_changer" {
+            if ownable {
+                try use_owner_changer(c, player, world, canon, block_id, bkey, uuid_str, pname, lp.game_mode, slot, held_bytes)
+                return 1u8
+            }
+            return fallback
+        }
+
+        // 3. Universal Key Changer
+        if held_item == "securitycraft:universal_key_changer" {
+            if is_passcode_block(block_id.copy()) {
+                try use_key_changer(c, player, world, pos, canon, block_id, bkey, uuid_str, pname)
+                return 1u8
+            }
+            return fallback
+        }
+
+        // 4. Universal Block Reinforcer (Lv1, Lv2, Lv3)
+        if held_item == "securitycraft:universal_block_reinforcer_lvl1" or
+            held_item == "securitycraft:universal_block_reinforcer_lvl2" or
+            held_item == "securitycraft:universal_block_reinforcer_lvl3" {
+            let handled = try use_block_reinforcer(c, player, world, wname, pos, canon, block_id, uuid_str, pname, lp.game_mode, slot, held_item, held_bytes)
+            if handled { return 1u8 }
+            return fallback
+        }
+
+        // 5. Allowlist / Denylist Modules (applied directly to ownable blocks)
+        if held_item == "securitycraft:whitelist_module" or held_item == "securitycraft:blacklist_module" {
+            if ownable {
+                try use_list_module(c, player, canon, block_id, bkey, uuid_str, pname, held_item, held_bytes)
+                return 1u8
+            }
+            return fallback
+        }
+
+        // 6. Codebreaker (1/3 crack chance on passcode blocks)
+        if held_item == "securitycraft:codebreaker" {
+            if is_passcode_block(block_id.copy()) {
+                try self.use_codebreaker(c, player, world, wname, canon, block_id, state_str, bkey, lp.game_mode, slot, held_bytes)
+                return 1u8
+            }
+            return fallback
+        }
+
+        // Sneaking with an item allows normal placement against protected blocks.
+        let sneaking = (u.flags & 1u32) != 0u32
+        let has_item = not held_item.is_empty()
+        if sneaking and has_item {
+            return 0u8
+        }
+
+        if u.hand != HAND_MAIN { return fallback }
+
+        if block_id == "securitycraft:inventory_scanner" {
+            let rec = try ensure_record(c, world, canon, block_id, bkey)
+            if not rec.is_owner(uuid_str, pname) {
+                send_msg(c, player, "<red>[SecurityCraft]</red> Only the owner can edit this scanner.", true)
+                return 1u8
+            }
+            var extra = WireWriter.new()
+            extra.block_pos(canon)
+            let window = try open_advanced(c, player, "securitycraft:inventory_scanner", "Inventory Scanner", extra.buf)
+            self.scanners.insert(player.raw, ScannerMenu { world: world, pos: canon, window: window })
+            // The host queues custom payloads, but sends slot updates immediately.
+            // Send saved filters after the client receives AdvancedOpenScreen.
+            self.pending_scanners.push((player.raw, (try c.server_tick()) + 2))
+            return 1u8
+        }
+
+        // 7. Passcode-protected blocks
+        if is_passcode_block(block_id.copy()) {
+            try self.interact_passcode_block(c, player, world, wname, pos, canon, block_id, state_str, bkey, uuid_str, pname)
+            return 1u8
+        }
+
+        // 8. Scanner doors, scanner trapdoors, retinal scanner
+        if is_scanner_block(block_id.copy()) {
+            try self.interact_scanner_block(c, player, world, canon, block_id, state_str, bkey, uuid_str, pname)
+            return 1u8
+        }
+
+        // 9. Reinforced iron door & reinforced iron trapdoor
+        if is_reinforced_entrance(block_id) or is_reinforced_container(block_id) {
+            try interact_reinforced_door(c, player, world, canon, block_id, bkey, uuid_str, pname)
+            return 1u8
+        }
+
+        return 0u8
+    }
+
+
+    fn on_payload(mut self, c: LiveCtx, input: List<u8>) ! AbiError {
+        if input.len() < 12 { return }
+        let player = Player { raw: u64_le(input, 0) }
+        let ch_len = usize(u32_le(input, 8))
+        if 12 + ch_len > input.len() { return }
+        var ch_bytes = List<u8>()
+        ch_bytes.reserve(ch_len)
+        for i in 12..12 + ch_len { ch_bytes.push(input[i]) }
+        let channel = String.from_utf8(ch_bytes) ?? String()
+        var body = List<u8>()
+        body.reserve(input.len() - (12 + ch_len))
+        for i in (12 + ch_len)..input.len() { body.push(input[i]) }
+
+        if channel == CH_GHOST_SLOT {
+            if let menu = self.scanners.find(player.raw) {
+                try update_ghost_slot(c, player, menu, body)
+            }
+        } else if channel == CH_SET_PASSCODE {
+            try on_set_passcode(c, player, body)
+        } else if channel == CH_CHECK_PASSCODE {
+            try self.on_check_passcode(c, player, body)
+        } else if channel == CH_SET_LIST_MODULE_DATA {
+            try on_set_list_module_data(c, player, body)
+        } else if channel == CH_TOGGLE_OPTION {
+            try on_toggle_option(c, player, body)
+        } else if channel == CH_SYNC_BLOCK_REINFORCER {
+            try on_sync_block_reinforcer(c, player, body)
+        }
+    }
+
+    fn on_check_passcode(mut self, c: LiveCtx, player: Player, body: List<u8>) ! AbiError {
+        let pkt = decode_passcode_packet(body) else return
+        let pos = pkt.pos else return
+
+        let lp = try c.live_player(player)
+        if lp.game_mode == GAME_MODE_SPECTATOR or not nearby(lp.x, lp.y, lp.z, pos) { return }
+        let world = World { raw: lp.world }
+        let state = try c.live_block_get(world, pos.x, pos.y, pos.z)
+        let state_str = try c.block_state_name(state)
+        let block_id = state_block_id(state_str.copy())
+        if not is_passcode_block(block_id.copy()) { return }
+
+        let canon = canonical_pos(block_id.copy(), state_str.copy(), pos)
+        let wname = try c.world_name(world)
+        let bkey = block_key(wname.copy(), canon)
+        let uuid_str = format_uuid(try c.player_uuid(player))
+        let pname = try c.player_name(player)
+
+        let rec = try load_block_record(c.token, bkey.copy()) else {
+            send_msg(c, player, "<red>[SecurityCraft]</red> No passcode configured on this block.", true)
+            return
+        }
+
+        if rec.is_denied(uuid_str.copy(), pname.copy()) and not rec.is_owner(uuid_str, pname) {
+            send_msg(c, player, "<red>[SecurityCraft]</red> Access denied.", true)
+            return
+        }
+
+        if rec.block_id != block_id or not rec.has_passcode() {
+            send_msg(c, player, "<red>[SecurityCraft]</red> No passcode is set yet.", true)
+            return
+        }
+
+        // Match the server pack's passcode_check_cooldown across all locks.
+        let now = try c.server_now_millis()
+        if now < (self.check_after.get(player.raw) ?? 0i64) {
+            send_msg(c, player, "<gold>[SecurityCraft]</gold> Wait a moment before trying again.", true)
+            return
+        }
+        self.check_after.insert(player.raw, now + 250)
+        let candidate = hash_salted_passcode(rec.passcode_salt.copy(), pkt.passcode)
+        if candidate == rec.passcode_hash {
+            // CheckPasscodeScreen waits for ClientboundContainerClose before activation.
+            // An untitled live window sends no OpenScreen. The 26.4.1 client closes its
+            // current screen regardless of the window number in ContainerClose.
+            let menu = try c.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x1"))
+            _ = try c.live_menu_open(player, menu, [])
+            try c.live_menu_close(player)
+            try self.activate_passcode_block(c, player, world, wname, canon, block_id, state_str, bkey)
+        } else {
+            play_sound_name(c, world, String("minecraft:block.note_block.bass"), pos, 0.8f32, 0.6f32)
+            send_msg(c, player, "<red>[SecurityCraft]</red> Incorrect passcode!", true)
+        }
+    }
+
+    fn interact_passcode_block(
+        mut self,
+        c: LiveCtx,
+        player: Player,
+        world: World,
+        wname: String,
+        clicked_pos: BlockPos,
+        canon: BlockPos,
+        block_id: String,
+        state_str: String,
+        bkey: String,
+        uuid_str: String,
+        pname: String,
+    ) ! AbiError {
+        let rec = try ensure_record(c, world, canon, block_id, bkey)
+        sync_be_nbt(c, world, canon, block_id.copy(), rec.copy())
+
+        if not rec.has_passcode() {
+            if rec.is_owner(uuid_str, pname) or is_operator(c, player) {
+                try send_open_screen(c, player, SCREEN_SET_PASSCODE, clicked_pos)
+            } else {
+                send_msg(c, player, "<red>[SecurityCraft]</red> No passcode set yet. Only <yellow>{rec.owner_name}</yellow> can configure it.", true)
+            }
+            return
+        }
+
+        if rec.is_denied(uuid_str.copy(), pname.copy()) and not rec.is_owner(uuid_str.copy(), pname.copy()) {
+            send_msg(c, player, "<red>[SecurityCraft]</red> Access denied.", true)
+            return
+        }
+
+        if rec.is_allowed(uuid_str, pname) {
+            try self.activate_passcode_block(c, player, world, wname, canon, block_id, state_str, bkey)
+            return
+        }
+
+        try send_open_screen(c, player, SCREEN_CHECK_PASSCODE, clicked_pos)
+    }
+
+    fn interact_scanner_block(
+        mut self,
+        c: LiveCtx,
+        player: Player,
+        world: World,
+        canon: BlockPos,
+        block_id: String,
+        state_str: String,
+        bkey: String,
+        uuid_str: String,
+        pname: String,
+    ) ! AbiError {
+        let rec = try ensure_record(c, world, canon, block_id, bkey)
+        let owner = rec.is_owner(uuid_str.copy(), pname.copy())
+        if rec.is_denied(uuid_str.copy(), pname.copy()) and not owner {
+            send_msg(c, player, "<red>[SecurityCraft]</red> Access denied.", true)
+            return
+        }
+        if owner or rec.is_allowed(uuid_str, pname) or is_operator(c, player) {
+            if is_openable_door(block_id.copy()) {
+                try toggle_door_state(c, world, canon, block_id)
+            } else if is_powered_switch(block_id.copy()) {
+                try self.trigger_redstone_pulse(c, world, canon, state_str)
+            }
+            send_msg(c, player, "<green>[SecurityCraft]</green> Scanner recognized <yellow>{pname}</yellow>.", true)
+        } else {
+            send_msg(c, player, "<red>[SecurityCraft]</red> Scanner rejected you. Owner: <yellow>{rec.owner_name}</yellow>.", true)
+        }
+    }
+
+    fn activate_passcode_block(
+        mut self,
+        c: LiveCtx,
+        player: Player,
+        world: World,
+        _wname: String,
+        canon: BlockPos,
+        block_id: String,
+        state_str: String,
+        bkey: String,
+    ) ! AbiError {
+        if is_openable_door(block_id.copy()) {
+            try toggle_door_state(c, world, canon, block_id)
+            return
+        }
+        if is_protected_container(block_id.copy()) {
+            try open_protected_container(c, player, world, canon, block_id, bkey)
+            return
+        }
+        if is_powered_switch(block_id.copy()) {
+            try self.trigger_redstone_pulse(c, world, canon, state_str)
+            send_msg(c, player, "<green>[SecurityCraft]</green> Keypad activated!", true)
+            return
+        }
+    }
+
+    fn trigger_redstone_pulse(mut self, c: LiveCtx, world: World, pos: BlockPos, state_str: String) ! AbiError {
+        let currently_on = state_prop(state_str.copy(), "powered") == some(String("true"))
+        let next_val = if currently_on { "false" } else { "true" }
+        let next_str = state_with_prop(state_str, "powered", next_val)
+        if let ok(next_st) = c.block_state_resolve(next_str) {
+            _ = try c.live_block_set(world, pos.x, pos.y, pos.z, next_st, BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS)
+            if let err(_) = c.live_block_update(world, pos.x, pos.y, pos.z, LIVE_UPDATE_NEIGHBORS, 0u32, next_st) {}
+        }
+        play_sound_name(c, world, String("minecraft:block.stone_button.click_on"), pos, 0.8f32, 1.0f32)
+        if not currently_on {
+            let now = try c.server_tick()
+            self.active_pulses.push(ActivePulse {
+                world: world.raw,
+                pos: pos,
+                expires_tick: now + KEYPAD_PULSE_TICKS,
+            })
+        }
+    }
+
+    fn use_codebreaker(
+        mut self,
+        c: LiveCtx,
+        player: Player,
+        world: World,
+        wname: String,
+        canon: BlockPos,
+        block_id: String,
+        state_str: String,
+        bkey: String,
+        game_mode: u32,
+        slot: u32,
+        held_bytes: List<u8>,
+    ) ! AbiError {
+        let rec = try ensure_record(c, world, canon, block_id, bkey)
+        let uuid = format_uuid(try c.player_uuid(player))
+        let name = try c.player_name(player)
+        if not rec.has_passcode() or (rec.is_denied(uuid, name) and not rec.is_owner(uuid, name)) {
+            send_msg(c, player, "<red>[SecurityCraft]</red> Access denied.", true)
+            return
+        }
+        let roll = try c.random_u64()
+        if game_mode != GAME_MODE_CREATIVE {
+            try damage_live_tool(c, player, slot, held_bytes, 5)
+        }
+        if (roll % 3u64) == 0u64 {
+            send_msg(c, player, "<green>[SecurityCraft]</green> Codebreaker succeeded!", true)
+            try self.activate_passcode_block(c, player, world, wname, canon, block_id, state_str, bkey)
+        } else {
+            play_sound_name(c, world, String("minecraft:block.note_block.bass"), canon, 0.8f32, 0.5f32)
+            send_msg(c, player, "<red>[SecurityCraft]</red> Codebreaker failed!", true)
+        }
+    }
+
+}
+
+fn on_attack_block(c: LiveCtx, input: List<u8>) -> u8 ! AbiError {
+    let u = BlockUseCall.decode(input) else return 0u8
+    let world = World { raw: u.world }
+    let player = Player { raw: u.player }
+    let state_str = try c.block_state_name(u.state)
+    let block_id = state_block_id(state_str.copy())
+    if not is_ownable_block(block_id.copy()) { return 0u8 }
+
+    let pos = BlockPos { x: u.x, y: u.y, z: u.z }
+    let canon = canonical_pos(block_id.copy(), state_str, pos)
+    let wname = try c.world_name(world)
+    let bkey = block_key(wname, canon)
+    let uuid = format_uuid(try c.player_uuid(player))
+    let lp = try c.live_player(player)
+    if lp.game_mode == GAME_MODE_SPECTATOR { return 1u8 }
+    let stack = try c.live_player_stack(player, lp.selected)
+    try remove_owned_block(c, player, world, canon, block_id, bkey, uuid, try c.player_name(player), lp.game_mode, lp.selected, stack, false)
+    return 1u8
+}
+
+fn on_set_passcode(c: LiveCtx, player: Player, body: List<u8>) ! AbiError {
+    let pkt = decode_passcode_packet(body) else return
+    let pos = pkt.pos else return
+    if pkt.passcode.is_empty() { return }
+
+    let lp = try c.live_player(player)
+    if lp.game_mode == GAME_MODE_SPECTATOR or not nearby(lp.x, lp.y, lp.z, pos) { return }
+    let world = World { raw: lp.world }
+    let state = try c.live_block_get(world, pos.x, pos.y, pos.z)
+    let state_str = try c.block_state_name(state)
+    let block_id = state_block_id(state_str.copy())
+    if not is_passcode_block(block_id.copy()) { return }
+
+    let canon = canonical_pos(block_id.copy(), state_str, pos)
+    let wname = try c.world_name(world)
+    let bkey = block_key(wname, canon)
+    let uuid_str = format_uuid(try c.player_uuid(player))
+    let pname = try c.player_name(player)
+
+    var rec = try ensure_record(c, world, canon, block_id, bkey)
+    if not rec.is_owner(uuid_str, pname) and not is_operator(c, player) {
+        send_msg(c, player, "<red>[SecurityCraft]</red> Only <yellow>{rec.owner_name}</yellow> can set the passcode.", false)
+        return
+    }
+
+    if rec.has_passcode() {
+        let main = live_stack_item_id(c, try c.live_player_stack(player, lp.selected))
+        let off = live_stack_item_id(c, try c.live_player_stack(player, 40))
+        let changer = some(String("securitycraft:universal_key_changer"))
+        if main != changer and off != changer {
+            send_msg(c, player, "<red>[SecurityCraft]</red> Use a Universal Key Changer to replace the passcode.", true)
+            return
+        }
+    }
+    let salt_bytes = try c.random_bytes(16u32)
+    let salt = bytes_to_hex(salt_bytes)
+    rec.passcode_salt = salt.copy()
+    rec.passcode_hash = hash_salted_passcode(salt, pkt.passcode)
+    try save_block_record(c.token, bkey, rec.copy())
+    sync_be_nbt(c, world, canon, block_id, rec)
+
+    play_sound_name(c, world, String("securitycraft:lock"), pos, 1.0f32, 1.0f32)
+    send_msg(c, player, "<green>[SecurityCraft]</green> Passcode set!", true)
+}
+
+fn on_set_list_module_data(c: LiveCtx, player: Player, body: List<u8>) ! AbiError {
+    let pkt = decode_list_module_data(body) else return
+    let lp = try c.live_player(player)
+    if lp.game_mode == GAME_MODE_SPECTATOR { return }
+    var target_slot: u32? = none
+    var target_bytes: List<u8> = []
+    for slot in [lp.selected, 40u32] {
+        let b = try c.live_player_stack(player, slot)
+        let id = live_stack_item_id(c, b.copy()) ?? String()
+        if id == "securitycraft:whitelist_module" or id == "securitycraft:blacklist_module" {
+            target_slot = some(slot)
+            target_bytes = b
+            break
+        }
+    }
+    let slot = target_slot else return
+
+    var ptags = List<Tag>()
+    for p in pkt.players { ptags.push(Tag.String(p.copy())) }
+    var ttags = List<Tag>()
+    for t in pkt.teams { ttags.push(Tag.String(t.copy())) }
+    var comp = LinkedMap<String, Tag>()
+    comp.insert(String("players"), Tag.List(ptags))
+    comp.insert(String("teams"), Tag.List(ttags))
+    comp.insert(String("affect_everyone"), Tag.Byte(if pkt.affect_everyone { 1i8 } else { 0i8 }))
+
+    let updated = live_stack_set_component(target_bytes, String("securitycraft:list_module_data"), some(Tag.Compound(comp)))
+    try c.live_player_stack_set(player, slot, updated)
+    send_msg(c, player, "<green>[SecurityCraft]</green> Module updated ({pkt.players.len()} players).", true)
+}
+
+fn on_toggle_option(c: LiveCtx, player: Player, body: List<u8>) ! AbiError {
+    let pkt = decode_toggle_option(body) else return
+    let pos = pkt.pos else return
+    let lp = try c.live_player(player)
+    if lp.game_mode == GAME_MODE_SPECTATOR or not nearby(lp.x, lp.y, lp.z, pos) { return }
+    let world = World { raw: lp.world }
+    let state = try c.live_block_get(world, pos.x, pos.y, pos.z)
+    let state_str = try c.block_state_name(state)
+    let block_id = state_block_id(state_str.copy())
+    if not is_ownable_block(block_id.copy()) { return }
+
+    let canon = canonical_pos(block_id.copy(), state_str, pos)
+    let wname = try c.world_name(world)
+    let bkey = block_key(wname, canon)
+    let uuid_str = format_uuid(try c.player_uuid(player))
+    let pname = try c.player_name(player)
+    var rec = try ensure_record(c, world, canon, block_id, bkey)
+    if not rec.is_owner(uuid_str, pname) and not is_operator(c, player) {
+        return
+    }
+    let key = "opt_{pkt.option_id}"
+    let cur = rec.options.get(key.copy()) ?? false
+    rec.options.insert(key, not cur)
+    try save_block_record(c.token, bkey, rec)
+    let state_label = if not cur { "ON" } else { "OFF" }
+    send_msg(c, player, "<green>[SecurityCraft]</green> Option #{pkt.option_id} toggled {state_label}.", true)
+}
+
+fn open_advanced(c: LiveCtx, player: Player, id: str, title: str, extra: List<u8>) -> u32 ! AbiError {
+    let menu = try c.id_resolve(REGISTRY_MENU, String(id))
+    let conn = try c.player_connection(player)
+    let window = try c.live_menu_open(player, menu, [])
+    let payload = advanced_screen(window, u32.wrap(menu.raw), String(title), extra)
+    try c.custom_payload_send(conn, String(CH_ADVANCED_OPEN), payload)
+    return u32.wrap(window)
+}
+
+fn open_reinforcer(c: LiveCtx, player: Player, hand: u32) -> u8 ! AbiError {
+    let lp = try c.live_player(player)
+    if lp.game_mode == GAME_MODE_SPECTATOR { return 0u8 }
+    let slot = if hand == HAND_MAIN { lp.selected } else { 40u32 }
+    let item = live_stack_item_id(c, try c.live_player_stack(player, slot)) else return 0u8
+    if not item.starts_with("securitycraft:universal_block_reinforcer_lvl") { return 0u8 }
+    let lvl1 = if item.ends_with("lvl1") { 1u8 } else { 0u8 }
+    _ = try open_advanced(c, player, "securitycraft:block_reinforcer", "Universal Block Reinforcer", [lvl1])
+    return 1u8
+}
+
+fn scanner_key(c: LiveCtx, player: Player, menu: ScannerMenu) -> String? ! AbiError {
+    let lp = try c.live_player(player)
+    let pos = menu.pos
+    if lp.world != menu.world.raw or lp.game_mode == GAME_MODE_SPECTATOR or not nearby(lp.x, lp.y, lp.z, pos) { return none }
+    let state = try c.live_block_get(menu.world, pos.x, pos.y, pos.z)
+    let id = state_block_id(try c.block_state_name(state))
+    if id != "securitycraft:inventory_scanner" { return none }
+    let key = block_key(try c.world_name(menu.world), pos)
+    let rec = try load_block_record(c.token, key) else return none
+    if rec.block_id != id or not rec.is_owner(format_uuid(try c.player_uuid(player)), try c.player_name(player)) { return none }
+    return some(key)
+}
+
+fn refresh_scanner(c: LiveCtx, player: Player, menu: ScannerMenu) ! AbiError {
+    let key = try scanner_key(c, player, menu) else return
+    let filters = try load_container_items(c.token, "ghost:{key}")
+    for (index, item) in filters {
+        if index >= 10 { continue }
+        if let stack = nbt_item_to_live_stack(c, item) {
+            try c.live_menu_slot(player, i32.wrap(index), stack)
+        }
+    }
+}
+
+fn update_ghost_slot(c: LiveCtx, player: Player, menu: ScannerMenu, body: List<u8>) ! AbiError {
+    let key = try scanner_key(c, player, menu) else return
+    let (index, stack) = ghost_slot(c, body) else return
+    let name = live_stack_item_id(c, stack) else return
+    var item = LinkedMap<String, Tag>()
+    item.insert(String("id"), Tag.String(name))
+    item.insert(String("count"), Tag.Int(1))
+    let components = live_stack_components(stack)
+    if not components.is_empty() { item.insert(String("components"), Tag.Compound(components)) }
+    var filters = try load_container_items(c.token, "ghost:{key}")
+    filters.insert(index, to_bytes(Tag.Compound(item)))
+    try save_container_items(c.token, "ghost:{key}", filters)
+    try c.live_menu_slot(player, i32.wrap(index), stack)
+}
+
+fn on_sync_block_reinforcer(c: LiveCtx, player: Player, body: List<u8>) ! AbiError {
+    let is_reinforcing = decode_sync_reinforcer(body) else return
+    let lp = try c.live_player(player)
+    if lp.game_mode == GAME_MODE_SPECTATOR { return }
+    for slot in [lp.selected, 40u32] {
+        let b = try c.live_player_stack(player, slot)
+        let id = live_stack_item_id(c, b.copy()) ?? String()
+        if id == "securitycraft:universal_block_reinforcer_lvl2" or id == "securitycraft:universal_block_reinforcer_lvl3" {
+            let comp: Tag? = if is_reinforcing { none } else { some(Tag.Compound(LinkedMap<String, Tag>())) }
+            let updated = live_stack_set_component(b, String("securitycraft:unreinforcing"), comp)
+            try c.live_player_stack_set(player, slot, updated)
+            let mode_str = if is_reinforcing { "Reinforcing" } else { "Unreinforcing" }
+            send_msg(c, player, "<gold>[SecurityCraft]</gold> Block Reinforcer mode: <yellow>{mode_str}</yellow>.", true)
+            return
+        }
+    }
+}
+
+
+fn interact_reinforced_door(
+    c: LiveCtx,
+    player: Player,
+    world: World,
+    canon: BlockPos,
+    block_id: String,
+    bkey: String,
+    uuid_str: String,
+    pname: String,
+) ! AbiError {
+    let rec = try ensure_record(c, world, canon, block_id, bkey)
+    let owner = rec.is_owner(uuid_str.copy(), pname.copy())
+    if rec.is_denied(uuid_str.copy(), pname.copy()) and not owner {
+        send_msg(c, player, "<red>[SecurityCraft]</red> Access denied.", true)
+        return
+    }
+    if owner or rec.is_allowed(uuid_str, pname) or is_operator(c, player) {
+        if is_reinforced_container(block_id) {
+            try open_protected_container(c, player, world, canon, block_id, bkey)
+        } else {
+            try toggle_door_state(c, world, canon, block_id)
+        }
+    } else {
+        send_msg(c, player, "<red>[SecurityCraft]</red> This block belongs to <yellow>{rec.owner_name}</yellow>.", true)
+    }
+}
+
+fn toggle_door_state(c: LiveCtx, world: World, canon: BlockPos, block_id: String) ! AbiError {
+    let cur_lower = try c.live_block_get(world, canon.x, canon.y, canon.z)
+    let lower_str = try c.block_state_name(cur_lower)
+    let is_open = state_prop(lower_str.copy(), "open") == some(String("true"))
+    let next_open = if is_open { "false" } else { "true" }
+    let new_lower_str = state_with_prop(lower_str, "open", next_open)
+    let lower = try c.block_state_resolve(new_lower_str)
+    var upper = lower
+    if is_two_block_door(block_id) {
+        let above = try c.live_block_get(world, canon.x, canon.y + 1, canon.z)
+        let other = try c.block_state_name(above)
+        if state_block_id(other) != block_id { return }
+        upper = try c.block_state_resolve(state_with_prop(other, "open", next_open))
+    }
+    if not (try replace_block(c, world, canon, block_id, lower, upper)) { return }
+    let sound_name = if block_id.ends_with("_fence_gate") {
+        if is_open { String("minecraft:block.fence_gate.close") } else { String("minecraft:block.fence_gate.open") }
+    } else if block_id.contains("trapdoor") {
+        if is_open { String("minecraft:block.iron_trapdoor.close") } else { String("minecraft:block.iron_trapdoor.open") }
+    } else {
+        if is_open { String("minecraft:block.iron_door.close") } else { String("minecraft:block.iron_door.open") }
+    }
+    play_sound_name(c, world, sound_name, canon, 1.0f32, 1.0f32)
+}
+
+fn open_protected_container(
+    c: LiveCtx,
+    player: Player,
+    world: World,
+    canon: BlockPos,
+    block_id: String,
+    bkey: String,
+) ! AbiError {
+    // The host grants virtual inventory tracking only to region events, commands and tasks.
+    let rec = try load_block_record(c.token, bkey) else return
+    if rec.block_id != block_id { return }
+    var request = LinkedMap<String, Tag>()
+    request.insert(String("player"), Tag.Long(i64.wrap(player.raw)))
+    request.insert(String("world"), Tag.Long(i64.wrap(world.raw)))
+    request.insert(String("pos"), Tag.IntArray([canon.x, canon.y, canon.z]))
+    request.insert(String("access"), rec.to_nbt())
+    _ = try c.task_schedule(TASK_OWNER_PLAYER, player.raw, 1, 0, OPEN_CONTAINER, to_bytes(Tag.Compound(request)))
+}
+
+fn open_container_task(ctx: RegionCtx) ! AbiError {
+    let request = match Event.read(0, try input_of(ctx.token)) {
+        ok(ev) => ev,
+        err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+    }
+    let player = request.player("player") else return
+    let world = World { raw: request.get<u64>("world") ?? 0 }
+    let pos = request.get<BlockPos>("pos") else return
+    let access = request.fields.find(String("access")) else return
+    let loc = try ctx.player_location(player)
+    if loc.world != world.raw or not nearby(loc.x, loc.y, loc.z, pos) { return }
+    if (try ctx.player_game_mode(player)) == GAME_MODE_SPECTATOR { return }
+    let block_id = state_block_id(try ctx.block_state_name(try ctx.block_get(world, pos)))
+    let bkey = block_key(try ctx.world_name(world), pos)
+    let rec = try load_block_record(ctx.token, bkey) else return
+    if rec.block_id != block_id or rec.to_nbt() != access { return }
+    if try container_busy(ctx.token, bkey) {
+        send_msg_region(ctx, player, "<gold>[SecurityCraft]</gold> This container is in use.", true)
+        return
+    }
+    let size = container_size(block_id)
+    let menu_id = match size {
+        5 => "minecraft:hopper",
+        3 | 9 => "minecraft:generic_9x1",
+        _ => "minecraft:generic_9x3",
+    }
+    let menu = try ctx.id_resolve(REGISTRY_MENU, String(menu_id))
+    let saved = try load_container_items(ctx.token, bkey)
+    let top = try ctx.inventory_open_virtual(player, menu, to_bytes(Tag.String(container_title(block_id))))
+    for (slot, item) in saved {
+        if slot >= size { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        try ctx.inventory_set(top, slot, item)
+    }
+    let view = try ctx.inventory_track_virtual(top, 0)
+    let mask = (1u64 << u64(size)) - 1
+    try ctx.inventory_set_virtual_interactive(top, mask, mask)
+    try track_container(ctx.token, view, bkey)
+}
+
+fn nearby(x: f64, y: f64, z: f64, pos: BlockPos) -> bool {
+    let dx = x - f64(pos.x) - 0.5
+    let dy = y - f64(pos.y) - 0.5
+    let dz = z - f64(pos.z) - 0.5
+    return dx * dx + dy * dy + dz * dz <= 49.0
+}
+
+fn remove_owned_block(
+    c: LiveCtx,
+    player: Player,
+    world: World,
+    canon: BlockPos,
+    block_id: String,
+    bkey: String,
+    uuid_str: String,
+    pname: String,
+    game_mode: u32,
+    slot: u32,
+    held_bytes: List<u8>,
+    remover: bool,
+) ! AbiError {
+    let rec = try ensure_record(c, world, canon, block_id, bkey)
+    if not rec.is_owner(uuid_str, pname) and not is_operator(c, player) {
+        send_msg(c, player, "<red>[SecurityCraft]</red> This block belongs to <yellow>{rec.owner_name}</yellow>.", true)
+        return
+    }
+    if not (try c.live_may_use(player, canon.x, canon.y, canon.z, held_bytes, true)) { return }
+    if try container_busy(c.token, bkey) {
+        send_msg(c, player, "<gold>[SecurityCraft]</gold> Close the container before removing it.", true)
+        return
+    }
+    var drops = List<List<u8>>()
+    if is_protected_container(block_id) {
+        let items = try load_container_items(c.token, bkey)
+        for (_, item) in items {
+            let stack = nbt_item_to_live_stack(c, item) else fail AbiError { code: STATUS_BAD_LAYOUT }
+            _ = try c.live_stack_encode(stack)
+            drops.push(stack)
+        }
+    }
+    if game_mode != GAME_MODE_CREATIVE {
+        if let stack = make_live_stack(c, item_for_block(block_id), 1) { drops.push(stack) }
+    }
+    let air = try c.block_state_resolve(String("minecraft:air"))
+    if not (try replace_block(c, world, canon, block_id, air, air)) { return }
+    try delete_block_record(c.token, bkey)
+    if is_protected_container(block_id) { try delete_container_items(c.token, bkey) }
+    if block_id == "securitycraft:inventory_scanner" { try delete_container_items(c.token, "ghost:{bkey}") }
+    if remover and game_mode != GAME_MODE_CREATIVE {
+        try damage_live_tool(c, player, slot, held_bytes, 476)
+    }
+    for stack in drops { _ = try c.live_player_give(player, stack, true) }
+    play_sound_name(c, world, String("minecraft:block.stone.break"), canon, 1.0f32, 1.0f32)
+}
+
+// Validate both halves before touching either. Defer shape changes until the pair agrees.
+fn replace_block(c: LiveCtx, world: World, pos: BlockPos, source: String, lower: u32, upper: u32) -> bool ! AbiError {
+    let previous = try c.live_block_get(world, pos.x, pos.y, pos.z)
+    let state = try c.block_state_name(previous)
+    if state_block_id(state) != source { return false }
+    let flags = BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_SUPPRESS_DROPS
+    if not is_two_block_door(source) {
+        return try c.live_block_set(world, pos.x, pos.y, pos.z, lower, flags)
+    }
+    if state_prop(state, "half") != some(String("lower")) { return false }
+    let above = try c.live_block_get(world, pos.x, pos.y + 1, pos.z)
+    let other = try c.block_state_name(above)
+    if state_block_id(other) != source or state_prop(other, "half") != some(String("upper")) { return false }
+    let first = BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE | BLOCK_UPDATE_SUPPRESS_DROPS
+    if not (try c.live_block_set(world, pos.x, pos.y, pos.z, lower, first)) { return false }
+    match c.live_block_set(world, pos.x, pos.y + 1, pos.z, upper, flags) {
+        ok(true) => return true,
+        ok(false) => {
+            _ = try c.live_block_set(world, pos.x, pos.y, pos.z, previous, first)
+            return false
+        },
+        err(e) => {
+            _ = try c.live_block_set(world, pos.x, pos.y, pos.z, previous, first)
+            fail e
+        },
+    }
+}
+
+fn use_owner_changer(
+    c: LiveCtx,
+    player: Player,
+    world: World,
+    canon: BlockPos,
+    block_id: String,
+    bkey: String,
+    uuid_str: String,
+    pname: String,
+    game_mode: u32,
+    slot: u32,
+    held_bytes: List<u8>,
+) ! AbiError {
+    var rec = try ensure_record(c, world, canon, block_id, bkey)
+    if not rec.is_owner(uuid_str, pname) and not is_operator(c, player) {
+        send_msg(c, player, "<red>[SecurityCraft]</red> Only <yellow>{rec.owner_name}</yellow> can change ownership.", true)
+        return
+    }
+
+    let custom_name = live_stack_custom_name(c, held_bytes.copy())
+    let new_owner = custom_name else {
+        send_msg(c, player, "<gold>[SecurityCraft]</gold> Rename this tool in an anvil to the new owner's name, or use <yellow>/sc owner <player></yellow>.", false)
+        return
+    }
+    let trimmed = new_owner.trim()
+    if not valid_player_name(trimmed) {
+        send_msg(c, player, "<gold>[SecurityCraft]</gold> Rename this tool in an anvil to the new owner's name.", false)
+        return
+    }
+
+    let new_uuid = resolve_player_uuid_str(c, trimmed.copy())
+    rec.owner_name = trimmed.copy()
+    rec.owner_uuid = new_uuid
+    try save_block_record(c.token, bkey, rec.copy())
+    sync_be_nbt(c, world, canon, block_id, rec)
+
+    if game_mode != GAME_MODE_CREATIVE {
+        try damage_live_tool(c, player, slot, held_bytes, 48)
+    }
+    send_msg(c, player, "<green>[SecurityCraft]</green> Ownership transferred to <yellow>{trimmed}</yellow>.", true)
+}
+
+fn use_key_changer(
+    c: LiveCtx,
+    player: Player,
+    world: World,
+    clicked_pos: BlockPos,
+    canon: BlockPos,
+    block_id: String,
+    bkey: String,
+    uuid_str: String,
+    pname: String,
+) ! AbiError {
+    let rec = try ensure_record(c, world, canon, block_id, bkey)
+    if not rec.is_owner(uuid_str, pname) and not is_operator(c, player) {
+        send_msg(c, player, "<red>[SecurityCraft]</red> Only <yellow>{rec.owner_name}</yellow> can change the passcode.", true)
+        return
+    }
+    sync_be_nbt(c, world, canon, block_id, rec)
+    try send_open_screen(c, player, SCREEN_CHANGE_PASSCODE, clicked_pos)
+}
+
+fn use_block_reinforcer(
+    c: LiveCtx,
+    player: Player,
+    world: World,
+    wname: String,
+    pos: BlockPos,
+    canon: BlockPos,
+    block_id: String,
+    uuid_str: String,
+    pname: String,
+    game_mode: u32,
+    slot: u32,
+    held_item: String,
+    held_bytes: List<u8>,
+) -> bool ! AbiError {
+    let is_unreinforcing = held_item != "securitycraft:universal_block_reinforcer_lvl1" and
+        live_stack_has_component(held_bytes.copy(), String("securitycraft:unreinforcing"))
+    let max_dmg = if held_item == "securitycraft:universal_block_reinforcer_lvl1" {
+        300
+    } else if held_item == "securitycraft:universal_block_reinforcer_lvl2" {
+        2700
+    } else {
+        0 // lvl3 is unbreakable
+    }
+
+    let target = if is_unreinforcing {
+        vanilla_id_for_reinforced(block_id)
+    } else {
+        reinforced_id_for_vanilla(block_id)
+    }
+    let id = target else return false
+    if let err(_) = c.id_resolve(REGISTRY_BLOCK, id) { return false }
+    if not (try c.live_may_use(player, pos.x, pos.y, pos.z, held_bytes, true)) { return true }
+    let bkey = block_key(wname, canon)
+    if is_unreinforcing {
+        let rec = try ensure_record(c, world, canon, block_id, bkey)
+        if not rec.is_owner(uuid_str, pname) and not is_operator(c, player) {
+            send_msg(c, player, "<red>[SecurityCraft]</red> This block belongs to <yellow>{rec.owner_name}</yellow>.", true)
+            return true
+        }
+    }
+    // A physical inventory and a virtual menu have different lifetimes. Avoid replacing
+    // either while items are still present.
+    if is_reinforced_container(id) or is_reinforced_container(block_id) {
+        let occupied = if is_unreinforcing {
+            (try container_busy(c.token, bkey)) or not (try load_container_items(c.token, bkey)).is_empty()
+        } else {
+            not (try c.live_container_read(world, pos.x, pos.y, pos.z)).is_empty()
+        }
+        if occupied {
+            send_msg(c, player, "<gold>[SecurityCraft]</gold> Empty and close the container before converting it.", true)
+            return true
+        }
+    }
+    let lower_str = try c.block_state_name(try c.live_block_get(world, canon.x, canon.y, canon.z))
+    let lower = convert_state(c, id, lower_str) else return false
+    var upper = lower
+    if is_two_block_door(block_id) {
+        let above = try c.live_block_get(world, canon.x, canon.y + 1, canon.z)
+        let converted = convert_state(c, id, try c.block_state_name(above)) else return false
+        upper = converted
+    }
+    if not (try replace_block(c, world, canon, block_id, lower, upper)) { return true }
+    if is_unreinforcing {
+        try delete_block_record(c.token, bkey)
+        if is_reinforced_container(block_id) { try delete_container_items(c.token, bkey) }
+    } else {
+        let rec = BlockRecord { owner_uuid: uuid_str.copy(), owner_name: pname.copy(), block_id: id.copy() }
+        try save_block_record(c.token, bkey, rec)
+        try save_last_target(c.token, uuid_str, wname, canon)
+        sync_be_nbt(c, world, canon, id, rec)
+    }
+    if game_mode != GAME_MODE_CREATIVE and max_dmg > 0 {
+        try damage_live_tool(c, player, slot, held_bytes, max_dmg)
+    }
+    play_sound_name(c, world, String("minecraft:block.stone.place"), pos, 0.8f32, 0.9f32)
+    return true
+}
+
+fn use_list_module(
+    c: LiveCtx,
+    player: Player,
+    _canon: BlockPos,
+    block_id: String,
+    bkey: String,
+    uuid_str: String,
+    pname: String,
+    held_item: String,
+    held_bytes: List<u8>,
+) ! AbiError {
+    var rec = try load_block_record(c.token, bkey) else return
+    if rec.block_id != block_id { return }
+    if not rec.is_owner(uuid_str, pname) and not is_operator(c, player) {
+        send_msg(c, player, "<red>[SecurityCraft]</red> Only <yellow>{rec.owner_name}</yellow> can install modules.", true)
+        return
+    }
+
+    let is_allow = held_item == "securitycraft:whitelist_module"
+    var players = List<String>()
+    var affect_everyone = false
+    if let Tag.Compound(m) = live_stack_get_component(held_bytes, String("securitycraft:list_module_data")) {
+        if let Tag.List(pl) = m.find(String("players")) {
+            for t in pl {
+                if let Tag.String(s) = t { players.push(s.copy()) }
+            }
+        }
+        if let Tag.Byte(b) = m.find(String("affect_everyone")) {
+            affect_everyone = b != 0i8
+        }
+    }
+
+    if is_allow {
+        rec.allowlist = players.copy()
+        rec.affect_everyone_allow = affect_everyone
+    } else {
+        rec.denylist = players.copy()
+        rec.affect_everyone_deny = affect_everyone
+    }
+    try save_block_record(c.token, bkey, rec)
+    let kind_name = if is_allow { "Allowlist" } else { "Denylist" }
+    send_msg(c, player, "<green>[SecurityCraft]</green> Applied <yellow>{kind_name}</yellow> module ({players.len()} players, everyone={affect_everyone}).", true)
+}
+
+fn handle_command(c: LiveCtx, input: List<u8>) ! AbiError {
+    let cmd = match CommandInput.read(input) {
+        ok(ci) => ci,
+        err(e) => {
+            reply(c, "<red>Invalid command input: {e}</red>", true)
+            return
+        },
+    }
+    let player = match cmd.sender {
+        Source.Player(p) => p,
+        _ => {
+            reply(c, "<red>Only players can run /sc commands.</red>", true)
+            return
+        },
+    }
+    let sub = if cmd.path.len() >= 2 { cmd.path[1].copy() } else { String("info") }
+    let lp = try c.live_player(player)
+    let world = World { raw: lp.world }
+    let wname = try c.world_name(world)
+    let uuid_str = format_uuid(try c.player_uuid(player))
+    let pname = try c.player_name(player)
+
+    // Check explicit coordinates variant: `/sc ownerpos <x> <y> <z> <player>`
+    var target_world = world
+    var target_wname = wname.copy()
+    var target_pos: BlockPos? = none
+    if let Tag.Int(cx) = cmd.args.find(String("x")) {
+        if let Tag.Int(cy) = cmd.args.find(String("y")) {
+            if let Tag.Int(cz) = cmd.args.find(String("z")) {
+                target_pos = some(BlockPos { x: cx, y: cy, z: cz })
+            }
+        }
+    }
+
+    if target_pos == none {
+        if let (tw, twname, tp) = find_target_block(c, player, lp, uuid_str.copy()) {
+            target_world = tw
+            target_wname = twname
+            target_pos = some(tp)
+        }
+    }
+
+    let raw_pos = target_pos else {
+        reply(c, "<red>[SecurityCraft]</red> Look at a SecurityCraft block (within 6 blocks) or right-click one first.", true)
+        return
+    }
+
+    let state = match c.live_block_get(target_world, raw_pos.x, raw_pos.y, raw_pos.z) {
+        ok(s) => s,
+        err(_) => {
+            reply(c, "<red>[SecurityCraft]</red> Target block is not loaded.", true)
+            return
+        },
+    }
+    let state_str = try c.block_state_name(state)
+    let block_id = state_block_id(state_str.copy())
+    if not is_ownable_block(block_id.copy()) {
+        reply(c, "<red>[SecurityCraft]</red> Block at ({raw_pos.x}, {raw_pos.y}, {raw_pos.z}) is not an ownable SecurityCraft block ({block_id}).", true)
+        return
+    }
+
+    let canon = canonical_pos(block_id.copy(), state_str, raw_pos)
+    let bkey = block_key(target_wname, canon)
+    var rec = try ensure_record(c, target_world, canon, block_id, bkey)
+
+    if sub == "info" {
+        let owner_disp = if rec.has_owner() { rec.owner_name.copy() } else { String("(unclaimed)") }
+        let pass_disp = if rec.has_passcode() { String("SET") } else { String("NOT SET") }
+        let allow_disp = if rec.affect_everyone_allow {
+            String("EVERYONE")
+        } else if rec.allowlist.is_empty() {
+            String("(none)")
+        } else {
+            rec.allowlist.join(", ")
+        }
+        let deny_disp = if rec.affect_everyone_deny {
+            String("EVERYONE")
+        } else if rec.denylist.is_empty() {
+            String("(none)")
+        } else {
+            rec.denylist.join(", ")
+        }
+        reply(
+            c,
+            "<gold>[SecurityCraft]</gold> <yellow>{block_id}</yellow> at ({canon.x}, {canon.y}, {canon.z}) | Owner: <green>{owner_disp}</green> | Passcode: <aqua>{pass_disp}</aqua> | Allow: {allow_disp} | Deny: {deny_disp}",
+            false,
+        )
+        return
+    }
+
+    // Management requires the owner or an operator.
+    let is_owner = rec.has_owner() and rec.is_owner(uuid_str.copy(), pname.copy())
+    let is_op = is_operator(c, player)
+    if not is_owner and not is_op {
+        reply(c, "<red>[SecurityCraft]</red> Only the owner (<yellow>{rec.owner_name}</yellow>) can modify this block.", true)
+        return
+    }
+
+    if sub == "clearpasscode" {
+        rec.passcode_hash = String()
+        rec.passcode_salt = String()
+        try save_block_record(c.token, bkey, rec.copy())
+        sync_be_nbt(c, target_world, canon, block_id, rec)
+        reply(c, "<green>[SecurityCraft]</green> Passcode cleared on ({canon.x}, {canon.y}, {canon.z}).", false)
+        return
+    }
+
+    let Tag.String(arg) = cmd.args.find(String("player")) else {
+        reply(c, "<red>[SecurityCraft]</red> Missing player name.", true)
+        return
+    }
+    let target_name = arg.trim()
+    if not valid_player_name(target_name) {
+        reply(c, "<red>[SecurityCraft]</red> Use a player name with 1–16 letters, numbers or underscores.", true)
+        return
+    }
+
+    if sub == "allow" {
+        _ = rec.add_allow(target_name.copy())
+        _ = rec.remove_deny(target_name.copy())
+        try save_block_record(c.token, bkey, rec)
+        reply(c, "<green>[SecurityCraft]</green> Added <yellow>{target_name}</yellow> to allowlist of ({canon.x}, {canon.y}, {canon.z}).", false)
+    } else if sub == "unallow" {
+        let removed = rec.remove_allow(target_name.copy())
+        try save_block_record(c.token, bkey, rec)
+        if removed {
+            reply(c, "<green>[SecurityCraft]</green> Removed <yellow>{target_name}</yellow> from allowlist.", false)
+        } else {
+            reply(c, "<gold>[SecurityCraft]</gold> <yellow>{target_name}</yellow> was not on the allowlist.", false)
+        }
+    } else if sub == "deny" {
+        _ = rec.add_deny(target_name.copy())
+        _ = rec.remove_allow(target_name.copy())
+        try save_block_record(c.token, bkey, rec)
+        reply(c, "<green>[SecurityCraft]</green> Added <yellow>{target_name}</yellow> to denylist of ({canon.x}, {canon.y}, {canon.z}).", false)
+    } else if sub == "undeny" {
+        let removed = rec.remove_deny(target_name.copy())
+        try save_block_record(c.token, bkey, rec)
+        if removed {
+            reply(c, "<green>[SecurityCraft]</green> Removed <yellow>{target_name}</yellow> from denylist.", false)
+        } else {
+            reply(c, "<gold>[SecurityCraft]</gold> <yellow>{target_name}</yellow> was not on the denylist.", false)
+        }
+    } else if sub == "owner" or sub == "ownerpos" {
+        let new_uuid = resolve_player_uuid_str(c, target_name.copy())
+        rec.owner_name = target_name.copy()
+        rec.owner_uuid = new_uuid
+        try save_block_record(c.token, bkey, rec.copy())
+        sync_be_nbt(c, target_world, canon, block_id, rec)
+        reply(c, "<green>[SecurityCraft]</green> Transferred ownership of ({canon.x}, {canon.y}, {canon.z}) to <yellow>{target_name}</yellow>.", false)
+    }
+}
+
+
+fn find_target_block(
+    c: LiveCtx,
+    _player: Player,
+    lp: LivePlayer,
+    uuid_str: String,
+) -> (World, String, BlockPos)? {
+    let world = World { raw: lp.world }
+    let yaw = f64(lp.yaw)
+    let pitch = f64(lp.pitch)
+    let cp = cos_deg(pitch)
+    let dx = -sin_deg(yaw) * cp
+    let dy = -sin_deg(pitch)
+    let dz = cos_deg(yaw) * cp
+    let from = Vec3 { x: lp.x, y: lp.eye_y, z: lp.z }
+    let to = Vec3 { x: lp.x + dx * 6.0, y: lp.eye_y + dy * 6.0, z: lp.z + dz * 6.0 }
+    if let ok(hit) = c.live_clip(world, from, to, LIVE_CLIP_OUTLINE, LIVE_CLIP_FLUID_NONE) {
+        if hit.hit != 0u32 {
+            let p = BlockPos { x: hit.block_x, y: hit.block_y, z: hit.block_z }
+            if let ok(st) = c.live_block_get(world, p.x, p.y, p.z) {
+                if let ok(sname) = c.block_state_name(st) {
+                    if is_ownable_block(state_block_id(sname)) {
+                        let ok(wname) = c.world_name(world) else return none
+                        return some((world, wname, p))
+                    }
+                }
+            }
+        }
+    }
+    if let ok(some(last)) = load_last_target(c.token, uuid_str) {
+        if let ok(w) = c.world_by_name(last.world_name.copy()) {
+            return some((w, last.world_name, last.pos))
+        }
+    }
+    return none
+}
+
+fn ensure_record(
+    c: LiveCtx,
+    world: World,
+    canon: BlockPos,
+    block_id: String,
+    bkey: String,
+) -> BlockRecord ! AbiError {
+    if let existing = try load_block_record(c.token, bkey.copy()) {
+        if existing.block_id == block_id { return existing }
+    }
+    // Fallback: try reading Owner NBT directly from the block entity (e.g., `/setblock` or migrated world).
+    var rec = BlockRecord {
+        block_id: block_id.copy(),
+    }
+    if let ok(be_raw) = c.live_block_entity_read(world, canon.x, canon.y, canon.z) {
+        if let ok(Tag.Compound(m)) = from_bytes(be_raw) {
+            if let Tag.String(oname) = m.find(String("owner")) {
+                if not oname.is_empty() and oname != "owner" {
+                    rec.owner_name = oname.copy()
+                }
+            }
+            if let Tag.String(ouuid) = m.find(String("ownerUUID")) {
+                if not ouuid.is_empty() and ouuid != "ownerUUID" {
+                    rec.owner_uuid = ouuid.copy()
+                }
+            }
+        }
+    }
+    if rec.has_owner() { try save_block_record(c.token, bkey, rec) }
+    return rec
+}
+
+fn sync_be_nbt(c: LiveCtx, world: World, canon: BlockPos, block_id: String, rec: BlockRecord) {
+    let client = owner_be_nbt(rec, LinkedMap<String, Tag>())
+    let height = if is_two_block_door(block_id) { 2 } else { 1 }
+    for dy in 0..height {
+        let y = canon.y + dy
+        let ok(state) = c.live_block_get(world, canon.x, y, canon.z) else continue
+        let ok(name) = c.block_state_name(state) else continue
+        if state_block_id(name) != block_id { continue }
+        var saved = client.copy()
+        if let ok(raw) = c.live_block_entity_read(world, canon.x, y, canon.z) {
+            let ok(Tag.Compound(fields)) = from_bytes(raw) else continue
+            saved = owner_be_nbt(rec, fields)
+        }
+        if let err(_) = c.live_block_entity_write(world, canon.x, y, canon.z, saved, client, true) {}
+    }
+}
+
+fn send_open_screen(c: LiveCtx, player: Player, data_type: i32, pos: BlockPos) ! AbiError {
+    let conn = try c.player_connection(player)
+    let payload = encode_open_screen_pos(data_type, pos)
+    try c.custom_payload_send(conn, String(CH_OPEN_SCREEN), payload)
+}
+
+fn is_operator(c: LiveCtx, player: Player) -> bool {
+    let uuid = match c.player_uuid(player) {
+        ok(u) => u,
+        err(_) => return false,
+    }
+    let op = match c.player_op_level(uuid) {
+        ok(l) => l,
+        err(_) => 0,
+    }
+    return op >= 2
+}
+
+fn valid_player_name(name: String) -> bool {
+    if name.is_empty() or name.len() > 16 { return false }
+    for ch in name.to_bytes() {
+        if ch == 95 or (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) { continue }
+        return false
+    }
+    return true
+}
+
+fn resolve_player_uuid_str(c: LiveCtx, name: String) -> String {
+    if let ok(p) = c.player_by_name(name) {
+        if let ok(u) = c.player_uuid(p) {
+            return format_uuid(u)
+        }
+    }
+    return String("ownerUUID")
+}
+
+fn send_msg(c: LiveCtx, player: Player, text: String, overlay: bool) {
+    let payload = match c.text_parse(text.copy()) {
+        ok(b) => b,
+        err(_) => to_bytes(Tag.String(text.copy())),
+    }
+    if let err(_) = c.player_send(player, payload, overlay) {}
+}
+
+fn reply(c: LiveCtx, text: String, failure: bool) {
+    let payload = match c.text_parse(text.copy()) {
+        ok(b) => b,
+        err(_) => to_bytes(Tag.String(text.copy())),
+    }
+    if let err(_) = c.command_reply(payload, failure) {}
+}
+
+fn play_sound_name(c: LiveCtx, world: World, sound_id: String, pos: BlockPos, vol: f32, pitch: f32) {
+    if let ok(entry) = c.id_resolve(REGISTRY_SOUND_EVENT, sound_id) {
+        let at = Vec3 { x: f64(pos.x) + 0.5, y: f64(pos.y) + 0.5, z: f64(pos.z) + 0.5 }
+        if let err(_) = c.live_sound(world, entry, SOUND_CATEGORY_BLOCK, at, vol, pitch, none) {}
+    }
+}
+
+/// Converts a block state string to `target_block_id`, preserving compatible properties and
+/// falling back to the target block's default state if any property is unsupported.
+fn convert_state(c: LiveCtx, target_block_id: String, src_state_str: String) -> u32? {
+    let src_props = state_props(src_state_str)
+    if not src_props.is_empty() {
+        let candidate = build_state_str(target_block_id.copy(), src_props.copy())
+        if let ok(st) = c.block_state_resolve(candidate) {
+            return some(st)
+        }
+        // Try matching properties that exist on the target's default state.
+        if let ok(def_st) = c.block_state_resolve(target_block_id.copy()) {
+            if let ok(def_str) = c.block_state_name(def_st) {
+                var target_props = state_props(def_str)
+                var changed = false
+                for (k, v) in src_props {
+                    if target_props.contains(k.copy()) {
+                        target_props.insert(k.copy(), v.copy())
+                        changed = true
+                    }
+                }
+                if changed {
+                    let merged = build_state_str(target_block_id.copy(), target_props)
+                    if let ok(st2) = c.block_state_resolve(merged) {
+                        return some(st2)
+                    }
+                }
+                return some(def_st)
+            }
+        }
+    }
+    return match c.block_state_resolve(target_block_id) {
+        ok(st) => some(st),
+        err(_) => none,
+    }
+}
+
+
+fn live_stack_item_id(c: LiveCtx, stack: List<u8>) -> String? {
+    if stack.len() < 8 { return none }
+    let count = i32.wrap(u32_le(stack, 4))
+    if count <= 0 { return none }
+    let item_num = u32_le(stack, 0)
+    // RegistryEntry handle layout: kind=6 (HANDLE_REGISTRY_ENTRY) in top 8 bits,
+    // generation=(registry + 1) in bits 32..55 (REGISTRY_ITEM=1 -> gen=2), index in low 32 bits.
+    let entry = RegistryEntry { raw: (6u64 << 56) | ((u64(REGISTRY_ITEM) + 1u64) << 32) | u64(item_num) }
+    return match c.id_name(entry) {
+        ok(s) => some(s),
+        err(_) => none,
+    }
+}
+
+fn make_live_stack(c: LiveCtx, item_id: String, count: i32) -> List<u8>? {
+    let entry = match c.id_resolve(REGISTRY_ITEM, item_id) {
+        ok(e) => e,
+        err(_) => return none,
+    }
+    var out = List<u8>()
+    put_u32_le(mut out, u32.wrap(entry.raw & 0xFFFFFFFFu64))
+    put_u32_le(mut out, u32.wrap(count))
+    return some(out)
+}
+
+fn nbt_item_to_live_stack(c: LiveCtx, nbt_bytes: List<u8>) -> List<u8>? {
+    let ok(Tag.Compound(m)) = from_bytes(nbt_bytes) else return none
+    let Tag.String(id) = m.find(String("id")) else return none
+    var count = 1
+    if let Tag.Int(n) = m.find(String("count")) { count = n }
+    if count <= 0 { return none }
+    let entry = match c.id_resolve(REGISTRY_ITEM, id) {
+        ok(e) => e,
+        err(_) => return none,
+    }
+    var out = List<u8>()
+    put_u32_le(mut out, u32.wrap(entry.raw & 0xFFFFFFFFu64))
+    put_u32_le(mut out, u32.wrap(count))
+    if let Tag.Compound(comps) = m.find(String("components")) {
+        if not comps.is_empty() {
+            out.extend(to_bytes(Tag.Compound(comps.copy())))
+        }
+    }
+    return some(out)
+}
+
+fn live_stack_components(stack: List<u8>) -> LinkedMap<String, Tag> {
+    if stack.len() <= 8 { return LinkedMap<String, Tag>() }
+    var tail = List<u8>()
+    tail.reserve(stack.len() - 8)
+    for i in 8..stack.len() { tail.push(stack[i]) }
+    if let ok(Tag.Compound(m)) = from_bytes(tail) {
+        return m
+    }
+    return LinkedMap<String, Tag>()
+}
+
+fn live_stack_get_component(stack: List<u8>, key: String) -> Tag? {
+    let m = live_stack_components(stack)
+    let value = m.find(key) else return none
+    return some(value.copy())
+}
+
+fn live_stack_has_component(stack: List<u8>, key: String) -> bool {
+    let m = live_stack_components(stack)
+    return m.contains(key)
+}
+
+fn live_stack_set_component(stack: List<u8>, key: String, val: Tag?) -> List<u8> {
+    if stack.len() < 8 { return stack.copy() }
+    var m = live_stack_components(stack.copy())
+    if let v = val {
+        m.insert(key.copy(), v.copy())
+    } else {
+        _ = m.remove(key)
+    }
+    var out = List<u8>()
+    for i in 0..8usize { out.push(stack[i]) }
+    if not m.is_empty() {
+        out.extend(to_bytes(Tag.Compound(m)))
+    }
+    return out
+}
+
+fn live_stack_custom_name(c: LiveCtx, stack: List<u8>) -> String? {
+    let tag = live_stack_get_component(stack, String("minecraft:custom_name")) else return none
+    if let Tag.String(s) = tag { return some(s.copy()) }
+    let raw = to_bytes(tag)
+    if let ok(plain) = c.text_plain(raw) {
+        if not plain.is_empty() { return some(plain) }
+    }
+    return none
+}
+
+fn damage_live_tool(c: LiveCtx, player: Player, slot: u32, stack: List<u8>, max_damage: i32) ! AbiError {
+    if stack.len() < 8 or max_damage <= 0 { return }
+    var cur_dmg = 0
+    if let Tag.Int(d) = live_stack_get_component(stack.copy(), String("minecraft:damage")) {
+        cur_dmg = d
+    }
+    let next_dmg = cur_dmg + 1
+    if next_dmg >= max_damage {
+        try c.live_player_stack_set(player, slot, [])
+    } else {
+        let updated = live_stack_set_component(stack, String("minecraft:damage"), some(Tag.Int(next_dmg)))
+        try c.live_player_stack_set(player, slot, updated)
+    }
+}

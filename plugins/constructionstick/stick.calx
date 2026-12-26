@@ -1,0 +1,545 @@
+/// Stick item stack inspection, data component persistence, options, and upgrades.
+module stick
+
+import calcite.{HANDLE_REGISTRY_ENTRY, LiveCtx, Player, REGISTRY_ITEM, RegistryEntry}
+import config.{PluginConfig, StickTierConfig}
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{Tag, decode_any, encode_any}
+
+// Lock enum ordinals (matching StickOptions$LOCK)
+pub const LOCK_HORIZONTAL: i32 = 0
+pub const LOCK_VERTICAL: i32 = 1
+pub const LOCK_NORTHSOUTH: i32 = 2
+pub const LOCK_EASTWEST: i32 = 3
+pub const LOCK_NOLOCK: i32 = 4
+
+// Direction enum ordinals (matching StickOptions$DIRECTION)
+pub const DIR_TARGET: i32 = 0
+pub const DIR_PLAYER: i32 = 1
+
+// Match enum ordinals (matching StickOptions$MATCH)
+pub const MATCH_EXACT: i32 = 0
+pub const MATCH_SIMILAR: i32 = 1
+pub const MATCH_ANY: i32 = 2
+
+// Upgrade registry IDs (matching Item*Template.UPGRADE_ID / UpgradeDefault)
+pub const UPGRADE_DEFAULT: str = "constructionstick:default"
+pub const UPGRADE_ANGEL: str = "constructionstick:upgrade_angel"
+pub const UPGRADE_DESTRUCTION: str = "constructionstick:upgrade_destruction"
+pub const UPGRADE_REPLACEMENT: str = "constructionstick:upgrade_replacement"
+pub const UPGRADE_UNBREAKABLE: str = "constructionstick:upgrade_unbreakable"
+pub const UPGRADE_BATTERY: str = "constructionstick:upgrade_battery"
+
+// Data component IDs registered in definitions.bin
+pub const COMP_LOCK: str = "constructionstick:lock"
+pub const COMP_DIRECTION: str = "constructionstick:direction"
+pub const COMP_REPLACE: str = "constructionstick:replace"
+pub const COMP_MATCH: str = "constructionstick:match"
+pub const COMP_RANDOM: str = "constructionstick:random"
+pub const COMP_ANGEL: str = "constructionstick:angel"
+pub const COMP_DESTRUCTION: str = "constructionstick:destruction"
+pub const COMP_UNBREAKABLE: str = "constructionstick:unbreakable"
+pub const COMP_BATTERY_ENABLED: str = "constructionstick:battery_enabled"
+pub const COMP_BATTERY: str = "constructionstick:battery"
+pub const COMP_SELECTED: str = "constructionstick:selected"
+pub const COMP_REPLACEMENT: str = "constructionstick:replacement"
+
+/// Decoded live stack: item runtime ID, count, and components compound.
+pub struct LiveStack {
+    pub item_id: u32
+    pub count: i32
+    pub components: LinkedMap<String, Tag>
+}
+
+impl LiveStack {
+    pub fn decode(bytes: List<u8>) -> LiveStack? {
+        if bytes.len() < 8 { return none }
+        let id = u32_le(bytes, 0)
+        let count = i32.wrap(u32_le(bytes, 4))
+        if count <= 0 { return none }
+        var comps = LinkedMap<String, Tag>()
+        if bytes.len() > 8 {
+            var at = 8usize
+            let ok(Tag.Compound(m)) = decode_any(bytes, mut at) else return none
+            if at != bytes.len() { return none }
+            comps = m
+        }
+        return some(LiveStack { item_id: id, count: count, components: comps })
+    }
+
+    pub fn encode(self) -> List<u8> {
+        if self.count <= 0 { return [] }
+        var out = List<u8>()
+        put_u32_le(mut out, self.item_id)
+        put_u32_le(mut out, u32.wrap(self.count))
+        if not self.components.is_empty() {
+            encode_any(Tag.Compound(self.components.copy()), mut out)
+        }
+        return out
+    }
+
+    pub fn simple(item_id: u32, count: i32) -> List<u8> {
+        if count <= 0 { return [] }
+        var out = List<u8>()
+        put_u32_le(mut out, item_id)
+        put_u32_le(mut out, u32.wrap(count))
+        return out
+    }
+}
+
+/// Parsed options & installed cores on a Construction Stick.
+pub struct StickState {
+    pub item_name: String
+    pub tier: StickTierConfig
+    pub lock: i32 = LOCK_NOLOCK
+    pub direction: i32 = DIR_TARGET
+    pub replace: bool = true
+    pub match_mode: i32 = MATCH_SIMILAR
+    pub random: bool = false
+    pub has_angel: bool = false
+    pub has_destruction: bool = false
+    pub has_replacement: bool = false
+    pub has_unbreakable: bool = false
+    pub has_battery: bool = false
+    pub battery: i32 = 0
+    pub selected: String
+    pub damage: i32 = 0
+    pub unbreaking: i32 = 0
+}
+
+impl StickState {
+    pub fn read(stack: LiveStack, item_name: String, tier: StickTierConfig) -> StickState {
+        var s = StickState {
+            item_name: item_name.copy(),
+            tier: tier,
+            selected: String(UPGRADE_DEFAULT),
+        }
+        let comps = stack.components.copy()
+        let custom = custom_data_of(comps)
+
+        s.lock = read_enum_comp(comps, custom, COMP_LOCK, "lock", LOCK_NOLOCK, parse_lock_str)
+        s.direction = read_enum_comp(comps, custom, COMP_DIRECTION, "direction", DIR_TARGET, parse_dir_str)
+        s.replace = read_bool_comp(comps, custom, COMP_REPLACE, "replace", true)
+        s.match_mode = read_enum_comp(comps, custom, COMP_MATCH, "match", MATCH_SIMILAR, parse_match_str)
+        s.random = read_bool_comp(comps, custom, COMP_RANDOM, "random", false)
+
+        s.has_angel = read_bool_comp(comps, custom, COMP_ANGEL, "angel", false)
+        s.has_destruction = read_bool_comp(comps, custom, COMP_DESTRUCTION, "destruction", false)
+        s.has_replacement = read_bool_comp(comps, custom, COMP_REPLACEMENT, "replacement", false)
+        s.has_unbreakable = comps.contains(String("minecraft:unbreakable")) or read_bool_comp(comps, custom, COMP_UNBREAKABLE, "unbreakable", false)
+        s.has_battery = read_bool_comp(comps, custom, COMP_BATTERY_ENABLED, "battery_enabled", false)
+        s.battery = read_int_comp(comps, COMP_BATTERY, 0).max(0)
+        s.damage = read_int_comp(comps, "minecraft:damage", 0).max(0)
+        if let Tag.Compound(enchants) = comps.find(String("minecraft:enchantments")) {
+            s.unbreaking = read_int_comp(enchants, "minecraft:unbreaking", 0).max(0).min(255)
+        }
+
+        let raw_sel = read_str_comp(comps, custom, COMP_SELECTED, "selected", String(UPGRADE_DEFAULT))
+        s.selected = s.validate_selected(raw_sel)
+        return s
+    }
+
+    pub fn validate_selected(self, candidate: String) -> String {
+        if candidate == UPGRADE_ANGEL and self.has_angel { return String(UPGRADE_ANGEL) }
+        if candidate == UPGRADE_DESTRUCTION and self.has_destruction { return String(UPGRADE_DESTRUCTION) }
+        if candidate == UPGRADE_REPLACEMENT and self.has_replacement { return String(UPGRADE_REPLACEMENT) }
+        return String(UPGRADE_DEFAULT)
+    }
+
+    pub fn test_lock(self, required: i32) -> bool {
+        return self.lock == LOCK_NOLOCK or self.lock == required
+    }
+
+    pub fn remaining_durability(self, creative: bool) -> i32 {
+        if creative or self.has_unbreakable {
+            return 1000000
+        }
+        if self.has_battery { return self.battery / self.tier.battery_usage }
+        let rem = self.tier.durability - self.damage
+        return if rem > 0 { rem } else { 0 }
+    }
+
+}
+
+/// Held stick lookup result (slot 0..8 for mainhand, 40 for offhand).
+pub struct HeldStick {
+    pub slot: u32
+    pub hand: u32
+    pub stack: LiveStack
+    pub state: StickState
+}
+
+pub fn item_name_of(ctx: LiveCtx, item_id: u32) -> String? {
+    // Calcite entry_handle uses the registry index plus one as its generation.
+    let raw = (u64(HANDLE_REGISTRY_ENTRY) << 56) | (u64(REGISTRY_ITEM + 1) << 32) | u64(item_id)
+    let entry = RegistryEntry { raw: raw }
+    return match ctx.id_name(entry) {
+        ok(name) => some(name),
+        err(_) => none,
+    }
+}
+
+/// Returns the Construction Stick in `hand` (0=mainhand, 1=offhand), or `none`.
+pub fn stick_in_hand(ctx: LiveCtx, player: Player, selected_slot: u32, hand: u32, cfg: PluginConfig) -> HeldStick? {
+    let slot = if hand == 0 { selected_slot } else { 40u32 }
+    let bytes = match ctx.live_player_stack(player, slot) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    let st = LiveStack.decode(bytes) else return none
+    let name = item_name_of(ctx, st.item_id) else return none
+    let tier = cfg.tier_for(name.copy()) else return none
+    let state = StickState.read(st, name, tier)
+    return some(HeldStick { slot: slot, hand: hand, stack: st, state: state })
+}
+
+/// Finds the Construction Stick the player is holding (main hand first, then offhand).
+pub fn find_held_stick(ctx: LiveCtx, player: Player, selected_slot: u32, cfg: PluginConfig) -> HeldStick? {
+    if let main = stick_in_hand(ctx, player, selected_slot, 0, cfg) {
+        return some(main)
+    }
+    return stick_in_hand(ctx, player, selected_slot, 1, cfg)
+}
+
+/// Applies a PacketStickOption (`key`, `value`) update to `stack` and returns the canonical
+/// `(option_label, value_label, desc)` for actionbar notification, or `none` if unknown key.
+pub fn apply_option(stack: mut LiveStack, state: mut StickState, key: String, value: String) -> (String, String, String)? {
+    if key == "lock" {
+        let v = parse_lock_str(value)
+        state.lock = v
+        stack.components.insert(String(COMP_LOCK), Tag.Int(v))
+        return some((String("Lock"), lock_name(v), lock_desc(v)))
+    } else if key == "direction" {
+        let v = parse_dir_str(value)
+        state.direction = v
+        stack.components.insert(String(COMP_DIRECTION), Tag.Int(v))
+        return some((String("Direction"), dir_name(v), dir_desc(v)))
+    } else if key == "replace" {
+        let v = parse_bool_str(value)
+        state.replace = v
+        stack.components.insert(String(COMP_REPLACE), Tag.Byte(if v { 1i8 } else { 0i8 }))
+        return some((String("Replace"), if v { String("Yes") } else { String("No") }, if v { String("Replace fluids/grass") } else { String("Air only") }))
+    } else if key == "match" {
+        let v = parse_match_str(value)
+        state.match_mode = v
+        stack.components.insert(String(COMP_MATCH), Tag.Int(v))
+        return some((String("Match"), match_name(v), match_desc(v)))
+    } else if key == "random" {
+        let v = parse_bool_str(value)
+        state.random = v
+        stack.components.insert(String(COMP_RANDOM), Tag.Byte(if v { 1i8 } else { 0i8 }))
+        return some((String("Random"), if v { String("Yes") } else { String("No") }, if v { String("Random hotbar blocks") } else { String("Target block") }))
+    } else if key == "upgrades" {
+        let norm = normalize_upgrade_id(value)
+        let validated = state.validate_selected(norm.copy())
+        if validated != norm { return none }
+        state.selected = validated.copy()
+        stack.components.insert(String(COMP_SELECTED), Tag.String(validated.copy()))
+        return some((String("Upgrade"), upgrade_label(validated.copy()), upgrade_desc(validated)))
+    }
+    return none
+}
+
+/// One point of wear per successful action. Tools with Unbreaking spend
+/// durability with probability 1 / (level + 1), independently for each block.
+pub fn wear_stick(ctx: LiveCtx, stack: mut LiveStack, state: StickState, amount: i32) {
+    if state.has_battery {
+        let energy = state.battery - amount * state.tier.battery_usage
+        stack.components.insert(String(COMP_BATTERY), Tag.Int(energy))
+        return
+    }
+    var damage = state.damage
+    for _ in 0..amount {
+        if state.unbreaking > 0 {
+            if let ok(roll) = ctx.random_u64() {
+                if roll % u64.wrap(state.unbreaking + 1) != 0 { continue }
+            }
+        }
+        damage += 1
+    }
+    if damage >= state.tier.durability {
+        stack.count = 0
+    } else if damage != state.damage {
+        stack.components.insert(String("minecraft:damage"), Tag.Int(damage))
+    }
+}
+
+/// Maps a template item ID (or short name) to `(component_key, upgrade_id, is_special)`.
+pub fn template_info(name: String) -> (String, String, bool)? {
+    return match name {
+        "constructionstick:template_angel" | "angel" => some((String(COMP_ANGEL), String(UPGRADE_ANGEL), false)),
+        "constructionstick:template_destruction" | "destruction" => some((String(COMP_DESTRUCTION), String(UPGRADE_DESTRUCTION), false)),
+        "constructionstick:template_replacement" | "replacement" => some((String(COMP_REPLACEMENT), String(UPGRADE_REPLACEMENT), false)),
+        "constructionstick:template_unbreakable" | "unbreakable" => some((String(COMP_UNBREAKABLE), String(UPGRADE_UNBREAKABLE), true)),
+        "constructionstick:template_battery" | "battery" => some((String(COMP_BATTERY_ENABLED), String(UPGRADE_BATTERY), true)),
+        _ => none,
+    }
+}
+
+/// Attempts to install an upgrade template onto a stick stack.
+/// Returns `ok(message)` if installed, or `err(reason)` if already installed / incompatible / not upgradeable.
+pub fn install_upgrade(stack: mut LiveStack, state: mut StickState, template_name: String) -> String ! String {
+    if not state.tier.upgradeable {
+        fail String("This stick cannot be upgraded.")
+    }
+    let (comp_key, upgrade_id, is_special) = template_info(template_name) else fail String("Unknown upgrade template.")
+    if upgrade_id == UPGRADE_ANGEL and state.has_angel { fail String("Angel upgrade is already installed.") }
+    if upgrade_id == UPGRADE_DESTRUCTION and state.has_destruction { fail String("Destruction upgrade is already installed.") }
+    if upgrade_id == UPGRADE_REPLACEMENT and state.has_replacement { fail String("Replacement upgrade is already installed.") }
+    if upgrade_id == UPGRADE_UNBREAKABLE {
+        if state.has_unbreakable { fail String("Unbreakable upgrade is already installed.") }
+        if state.has_battery { fail String("Unbreakable is incompatible with Battery upgrade.") }
+    }
+    if upgrade_id == UPGRADE_BATTERY {
+        if state.has_battery { fail String("Battery upgrade is already installed.") }
+        if state.has_unbreakable { fail String("Battery is incompatible with Unbreakable upgrade.") }
+    }
+    stack.components.insert(comp_key, Tag.Byte(1i8))
+    if upgrade_id == UPGRADE_UNBREAKABLE {
+        state.has_unbreakable = true
+        stack.components.insert(String("minecraft:unbreakable"), Tag.Compound(LinkedMap<String, Tag>()))
+    } else if upgrade_id == UPGRADE_BATTERY {
+        state.has_battery = true
+    } else if not is_special {
+        if upgrade_id == UPGRADE_ANGEL { state.has_angel = true }
+        if upgrade_id == UPGRADE_DESTRUCTION { state.has_destruction = true }
+        if upgrade_id == UPGRADE_REPLACEMENT { state.has_replacement = true }
+        state.selected = upgrade_id.copy()
+        stack.components.insert(String(COMP_SELECTED), Tag.String(upgrade_id.copy()))
+    }
+    return "Installed {upgrade_label(upgrade_id)} upgrade!"
+}
+
+/// Encodes an option actionbar notification matching Construction Sticks' colored style.
+pub fn option_message_nbt(label: String, val: String, desc: String) -> List<u8> {
+    var root = LinkedMap<String, Tag>()
+    root.insert(String("text"), Tag.String("{label}: "))
+    root.insert(String("color"), Tag.String(String("aqua")))
+    var extra = List<Tag>()
+
+    var v_tag = LinkedMap<String, Tag>()
+    v_tag.insert(String("text"), Tag.String(val.copy()))
+    v_tag.insert(String("color"), Tag.String(String("white")))
+    extra.push(Tag.Compound(v_tag))
+
+    var sep = LinkedMap<String, Tag>()
+    sep.insert(String("text"), Tag.String(String(" - ")))
+    sep.insert(String("color"), Tag.String(String("gray")))
+    extra.push(Tag.Compound(sep))
+
+    var d_tag = LinkedMap<String, Tag>()
+    d_tag.insert(String("text"), Tag.String(desc.copy()))
+    d_tag.insert(String("color"), Tag.String(String("white")))
+    extra.push(Tag.Compound(d_tag))
+
+    root.insert(String("extra"), Tag.List(extra))
+    var out = List<u8>()
+    encode_any(Tag.Compound(root), mut out)
+    return out
+}
+
+pub fn plain_text_nbt(text: String, color: str = "white") -> List<u8> {
+    var root = LinkedMap<String, Tag>()
+    root.insert(String("text"), Tag.String(text.copy()))
+    root.insert(String("color"), Tag.String(String(color)))
+    var out = List<u8>()
+    encode_any(Tag.Compound(root), mut out)
+    return out
+}
+
+// --- helpers -----------------------------------------------------------------
+
+fn custom_data_of(comps: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> {
+    if let Tag.Compound(cd) = comps.find(String("minecraft:custom_data")) {
+        return cd.copy()
+    }
+    return LinkedMap<String, Tag>()
+}
+
+fn read_enum_comp(
+    comps: LinkedMap<String, Tag>,
+    custom: LinkedMap<String, Tag>,
+    comp_key: str,
+    cd_key: str,
+    default_val: i32,
+    parser: fn(String) -> i32,
+) -> i32 {
+    if let tag = comps.find(String(comp_key)) {
+        match tag {
+            Tag.Int(v) => return v,
+            Tag.Byte(b) => return i32(b),
+            Tag.Short(s) => return i32(s),
+            Tag.String(s) => return parser(s),
+            _ => {},
+        }
+    }
+    if let tag = custom.find(String(cd_key)) {
+        match tag {
+            Tag.Int(v) => return v,
+            Tag.Byte(b) => return i32(b),
+            Tag.String(s) => return parser(s),
+            _ => {},
+        }
+    }
+    return default_val
+}
+
+fn read_bool_comp(
+    comps: LinkedMap<String, Tag>,
+    custom: LinkedMap<String, Tag>,
+    comp_key: str,
+    cd_key: str,
+    default_val: bool,
+) -> bool {
+    if let tag = comps.find(String(comp_key)) {
+        match tag {
+            Tag.Byte(b) => return b != 0i8,
+            Tag.Int(v) => return v != 0,
+            Tag.String(s) => return parse_bool_str(s),
+            _ => {},
+        }
+    }
+    if let tag = custom.find(String(cd_key)) {
+        match tag {
+            Tag.Byte(b) => return b != 0i8,
+            Tag.Int(v) => return v != 0,
+            Tag.String(s) => return parse_bool_str(s),
+            _ => {},
+        }
+    }
+    return default_val
+}
+
+fn read_int_comp(comps: LinkedMap<String, Tag>, comp_key: str, default_val: i32) -> i32 {
+    if let tag = comps.find(String(comp_key)) {
+        match tag {
+            Tag.Int(v) => return v,
+            Tag.Short(s) => return i32(s),
+            Tag.Byte(b) => return i32(b),
+            _ => {},
+        }
+    }
+    return default_val
+}
+
+fn read_str_comp(
+    comps: LinkedMap<String, Tag>,
+    custom: LinkedMap<String, Tag>,
+    comp_key: str,
+    cd_key: str,
+    default_val: own String,
+) -> String {
+    if let Tag.String(s) = comps.find(String(comp_key)) {
+        return s.copy()
+    }
+    if let Tag.String(s) = custom.find(String(cd_key)) {
+        return s.copy()
+    }
+    return default_val
+}
+
+pub fn parse_lock_str(s: String) -> i32 {
+    return match s.to_lower_root() {
+        "horizontal" | "0" => LOCK_HORIZONTAL,
+        "vertical" | "1" => LOCK_VERTICAL,
+        "northsouth" | "2" => LOCK_NORTHSOUTH,
+        "eastwest" | "3" => LOCK_EASTWEST,
+        "nolock" | "4" => LOCK_NOLOCK,
+        _ => LOCK_NOLOCK,
+    }
+}
+
+pub fn parse_dir_str(s: String) -> i32 {
+    return match s.to_lower_root() {
+        "target" | "0" => DIR_TARGET,
+        "player" | "1" => DIR_PLAYER,
+        _ => DIR_TARGET,
+    }
+}
+
+pub fn parse_match_str(s: String) -> i32 {
+    return match s.to_lower_root() {
+        "exact" | "0" => MATCH_EXACT,
+        "similar" | "1" => MATCH_SIMILAR,
+        "any" | "2" => MATCH_ANY,
+        _ => MATCH_SIMILAR,
+    }
+}
+
+pub fn parse_bool_str(s: String) -> bool {
+    let lo = s.to_lower_root()
+    return lo == "yes" or lo == "true" or lo == "1" or lo == "on"
+}
+
+fn normalize_upgrade_id(s: String) -> String {
+    let lo = s.to_lower_root()
+    if lo == "default" or lo == "construction" or lo == UPGRADE_DEFAULT { return String(UPGRADE_DEFAULT) }
+    if lo == "angel" or lo == "upgrade_angel" or lo == UPGRADE_ANGEL { return String(UPGRADE_ANGEL) }
+    if lo == "destruction" or lo == "upgrade_destruction" or lo == UPGRADE_DESTRUCTION { return String(UPGRADE_DESTRUCTION) }
+    if lo == "replacement" or lo == "upgrade_replacement" or lo == UPGRADE_REPLACEMENT { return String(UPGRADE_REPLACEMENT) }
+    return lo
+}
+
+pub fn lock_name(v: i32) -> String {
+    return match v {
+        0 => String("Horizontal"),
+        1 => String("Vertical"),
+        2 => String("North/South"),
+        3 => String("East/West"),
+        _ => String("No Lock"),
+    }
+}
+
+fn lock_desc(v: i32) -> String {
+    return match v {
+        0 => String("Extend horizontally in front of original block"),
+        1 => String("Extend vertically in front of original block"),
+        2 => String("Extend North/South on top/bottom of original block"),
+        3 => String("Extend East/West on top/bottom of original block"),
+        _ => String("Extend in any direction on face plane"),
+    }
+}
+
+pub fn dir_name(v: i32) -> String {
+    return if v == DIR_PLAYER { String("Player") } else { String("Target") }
+}
+
+fn dir_desc(v: i32) -> String {
+    return if v == DIR_PLAYER { String("Place blocks facing player") } else { String("Match orientation of target block") }
+}
+
+pub fn match_name(v: i32) -> String {
+    return match v {
+        0 => String("Exact"),
+        1 => String("Similar"),
+        _ => String("Any"),
+    }
+}
+
+fn match_desc(v: i32) -> String {
+    return match v {
+        0 => String("Only extend exact same block"),
+        1 => String("Extend similar blocks"),
+        _ => String("Extend any non-air block"),
+    }
+}
+
+pub fn upgrade_label(id: String) -> String {
+    return match id {
+        "constructionstick:upgrade_angel" => String("Angel"),
+        "constructionstick:upgrade_destruction" => String("Destruction"),
+        "constructionstick:upgrade_replacement" => String("Replacement"),
+        "constructionstick:upgrade_unbreakable" => String("Unbreakable"),
+        "constructionstick:upgrade_battery" => String("Battery"),
+        _ => String("Construction"),
+    }
+}
+
+fn upgrade_desc(id: String) -> String {
+    return match id {
+        "constructionstick:upgrade_angel" => String("Place blocks behind target or in midair"),
+        "constructionstick:upgrade_destruction" => String("Destroy connected matching blocks"),
+        "constructionstick:upgrade_replacement" => String("Swap connected blocks with offhand block"),
+        _ => String("Extend blocks on clicked face"),
+    }
+}

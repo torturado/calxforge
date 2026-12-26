@@ -1,0 +1,458 @@
+/// MezzConfig 0.7.6 server-side plugin for Calcite 26.4.1 (NeoForge 26.4.1 clients).
+///
+/// Implements:
+/// - Persistent `server_id` UUID stored in plugin persistence (or optional `config.toml` override).
+/// - `mezz_config:server_identity` (Play S2C): 16-byte big-endian UUID (`IdentityPacket`).
+/// - `mezz_config:server_config_sync` (Play S2C): chunked MZCF v1 fragments wrapping big-endian
+///   DataOutputStream-encoded `ServerConfigSyncPayload` (`SyncPacket`), synced on player join.
+/// - Default JEI `jei-server.ini` `[permissions]` schema plus `config_sync` v1.0.0 service so
+///   sibling plugins (such as `jei`) can push live config updates and broadcast them to clients.
+module plugin
+
+import calcite.{
+    AbiError, CALL_KIND_LIVE, CALL_KIND_SERVICE, DATA_OWNER_GLOBAL, GlobalCtx,
+    LIFETIME_SAVED, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_RELOAD,
+    LIVE_CALL_START, LOG_LEVEL_INFO, LOG_LEVEL_WARN, LiveCtx, PROTOCOL_STATE_PLAY,
+    Player, STATUS_DENIED,
+}
+import calcite.abi
+import calcite.kit.{service_input}
+import common.{WireReader, WireWriter}
+import std.bytes.{u64_le}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.toml.{Toml, parse as toml_parse}
+
+const CHANNEL_SERVER_IDENTITY: str = "mezz_config:server_identity"
+const CHANNEL_SERVER_CONFIG_SYNC: str = "mezz_config:server_config_sync"
+
+// Matches `ServerConfigPayloadChunker` in mezz_config 0.7.6.
+const MAX_CHUNK_DATA_LENGTH: usize = 30720
+const CHUNK_ENVELOPE_VERSION: u8 = 1
+const MAX_REASSEMBLED_LENGTH: usize = 1048576
+
+const DEFAULT_CONFIG: str = "# MezzConfig 0.7.6 server configuration\n# Leave server_id empty to auto-generate and persist a UUID in world data.\nserver_id = \"\"\n\n[jei_permissions]\nenableCheatModeForOp = true\nenableCheatModeForCreative = true\nenableCheatModeForGive = false\n"
+
+struct ConfigEntry {
+    category: String
+    name: String
+    value: String
+}
+
+struct SyncedSchema {
+    mod_id: String
+    file_name: String
+    entries: List<ConfigEntry>
+}
+
+struct MezzConfigState {
+    initialized: bool = false
+    server_id_most: i64 = 0
+    server_id_least: i64 = 0
+    next_message_id: i64 = 1
+    schemas: List<SyncedSchema> = []
+    players: List<u64> = []
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    return match register(ctx) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    if let err(_) = ctx.config_write_default(String(DEFAULT_CONFIG)) {}
+    let play_mask = 1u32 << PROTOCOL_STATE_PLAY
+    try ctx.channel_register(String(CHANNEL_SERVER_IDENTITY), play_mask)
+    try ctx.channel_register(String(CHANNEL_SERVER_CONFIG_SYNC), play_mask)
+    _ = try ctx.service_export(String("config_sync"), String("1.0.0"))
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return MezzConfigState {}
+}
+
+impl abi.LiveInstance for MezzConfigState {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        let c = LiveCtx { token: ctx }
+        if kind == CALL_KIND_SERVICE {
+            self.handle_service(c, input)
+            return 0
+        }
+        if kind != CALL_KIND_LIVE {
+            return 0
+        }
+        if target == u64(LIVE_CALL_START) {
+            self.initialize(c)
+        } else if target == u64(LIVE_CALL_RELOAD) {
+            self.reload_config(c)
+            self.broadcast_all_schemas(c)
+        } else if target == u64(LIVE_CALL_PLAYER_JOIN) {
+            if not self.initialized { self.initialize(c) }
+            if input.len() >= 8 {
+                let raw = u64_le(input, 0)
+                if not self.players.contains(raw) {
+                    self.players.push(raw)
+                }
+                self.sync_player(c, Player { raw: raw })
+            }
+        } else if target == u64(LIVE_CALL_PLAYER_LEAVE) {
+            if input.len() >= 8 {
+                let raw = u64_le(input, 0)
+                self.remove_player(raw)
+            }
+        }
+        return 0
+    }
+}
+
+impl MezzConfigState {
+    fn initialize(mut self, ctx: LiveCtx) {
+        self.initialized = true
+        self.load_or_create_server_id(ctx)
+        self.reload_config(ctx)
+        let uuid_text = format_uuid(self.server_id_most, self.server_id_least)
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "MezzConfig 0.7.6 ready (server_id={uuid_text}, schemas={self.schemas.len()})") {}
+    }
+
+    fn reload_config(mut self, ctx: LiveCtx) {
+        var op_cheat = true
+        var creative_cheat = true
+        var give_cheat = false
+        if let ok(text) = ctx.config_read() {
+            if let ok(Toml.Table(root)) = toml_parse(text) {
+                if let v = root.find(String("server_id")) {
+                    if let sid = v.as_str() {
+                        if let (most, least) = parse_uuid(sid.trim()) {
+                            self.server_id_most = most
+                            self.server_id_least = least
+                        }
+                    }
+                }
+                if let Toml.Table(perms) = root.find(String("jei_permissions")) {
+                    if let Toml.Bool(v) = perms.find(String("enableCheatModeForOp")) { op_cheat = v }
+                    if let Toml.Bool(v) = perms.find(String("enableCheatModeForCreative")) { creative_cheat = v }
+                    if let Toml.Bool(v) = perms.find(String("enableCheatModeForGive")) { give_cheat = v }
+                }
+            }
+        }
+        // Only install defaults for jei-server.ini if not already pushed by the jei plugin.
+        if not self.has_schema("jei", "jei-server.ini") {
+            self.upsert_schema(SyncedSchema {
+                mod_id: String("jei"),
+                file_name: String("jei-server.ini"),
+                entries: [
+                    ConfigEntry { category: String("permissions"), name: String("enableCheatModeForOp"), value: bool_str(op_cheat) },
+                    ConfigEntry { category: String("permissions"), name: String("enableCheatModeForCreative"), value: bool_str(creative_cheat) },
+                    ConfigEntry { category: String("permissions"), name: String("enableCheatModeForGive"), value: bool_str(give_cheat) },
+                ],
+            })
+        }
+    }
+
+    fn load_or_create_server_id(mut self, ctx: LiveCtx) {
+        // 1. Check explicit config.toml override first.
+        if let ok(text) = ctx.config_read() {
+            if let ok(Toml.Table(root)) = toml_parse(text) {
+                if let v = root.find(String("server_id")) {
+                    if let sid = v.as_str() {
+                        if let (most, least) = parse_uuid(sid.trim()) {
+                            self.server_id_most = most
+                            self.server_id_least = least
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Check persisted global data (`LIFETIME_SAVED`).
+        if let ok(raw) = ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, String("server_id")) {
+            if not raw.is_empty() {
+                var at: usize = 0
+                if let ok(Tag.Compound(record)) = decode_any(raw, mut at) {
+                    if let Tag.LongArray(pair) = record.find(String("uuid")) {
+                        if pair.len() == 2 and (pair[0] != 0 or pair[1] != 0) {
+                            self.server_id_most = pair[0]
+                            self.server_id_least = pair[1]
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Generate a new RFC 4122 UUIDv4 and persist it.
+        var bytes = match ctx.random_bytes(16) {
+            ok(b) => b,
+            err(_) => [0x4du8, 0x5au8, 0x43u8, 0x46u8, 0x26u8, 0x04u8, 0x41u8, 0x01u8, 0x80u8, 0x07u8, 0x06u8, 0x00u8, 0xcau8, 0x1cu8, 0x17u8, 0xe1u8],
+        }
+        if bytes.len() == 16 {
+            bytes[6] = (bytes[6] & 0x0Fu8) | 0x40u8
+            bytes[8] = (bytes[8] & 0x3Fu8) | 0x80u8
+            self.server_id_most = bytes_to_i64_be(bytes, 0)
+            self.server_id_least = bytes_to_i64_be(bytes, 8)
+        }
+        var nbt = List<u8>()
+        var record = LinkedMap<String, Tag>()
+        record.insert(String("uuid"), Tag.LongArray([self.server_id_most, self.server_id_least]))
+        encode_any(Tag.Compound(record), mut nbt)
+        if let err(e) = ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, String("server_id"), nbt) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "MezzConfig failed to persist server_id: {e}") {}
+        }
+    }
+
+    fn has_schema(self, mod_id: str, file_name: str) -> bool {
+        for s in self.schemas {
+            if s.mod_id == mod_id and s.file_name == file_name {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn upsert_schema(mut self, schema: own SyncedSchema) {
+        for i in 0..self.schemas.len() {
+            if self.schemas[i].mod_id == schema.mod_id and self.schemas[i].file_name == schema.file_name {
+                self.schemas[i] = schema
+                return
+            }
+        }
+        self.schemas.push(schema)
+    }
+
+    fn remove_player(mut self, raw: u64) {
+        var i: usize = 0
+        while i < self.players.len() {
+            if self.players[i] == raw {
+                _ = self.players.remove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    /// Service `config_sync` function 0: register/update a server config schema from another plugin
+    /// (format: VarInt-prefixed modId, fileName, VarInt count, then count * (category, name, value))
+    /// and broadcast it to online players.
+    fn handle_service(mut self, ctx: LiveCtx, data: List<u8>) {
+        if not self.initialized { self.initialize(ctx) }
+        let req = service_input(data) else return
+        if req.function != 0 { return }
+        var rd = WireReader.new(req.args)
+        let mod_id = rd.string() else return
+        let file_name = rd.string() else return
+        if mod_id != req.caller or mod_id.len() > 128 or file_name.len() > 512 { return }
+        let count = rd.varint() else return
+        if count < 0 or count > 4096 { return }
+        var entries = List<ConfigEntry>()
+        for _ in 0..usize.wrap(count) {
+            let category = rd.string() else return
+            let name = rd.string() else return
+            let value = rd.string() else return
+            if category.len() > 128 or name.len() > 128 or value.len() > 262144 { return }
+            entries.push(ConfigEntry { category: category, name: name, value: value })
+        }
+        if rd.remaining() != 0 { return }
+        let schema = SyncedSchema { mod_id: mod_id, file_name: file_name, entries: entries }
+        if encode_sync_payload(schema).len() > MAX_REASSEMBLED_LENGTH { return }
+        self.upsert_schema(schema.copy())
+        self.broadcast_schema(ctx, schema)
+        _ = abi.invocation_output(ctx.token, [1u8])
+    }
+
+    fn next_msg_id(mut self) -> i64 {
+        let id = self.next_message_id
+        self.next_message_id = if id == i64.MAX { 1 } else { id + 1 }
+        return id
+    }
+
+    fn sync_player(mut self, ctx: LiveCtx, player: Player) {
+        let conn = match ctx.player_connection(player) {
+            ok(c) => c,
+            err(_) => return,
+        }
+        // 1. Send `mezz_config:server_identity` (16-byte UUID, big-endian).
+        var id_writer = WireWriter.new()
+        id_writer.i64_be(self.server_id_most)
+        id_writer.i64_be(self.server_id_least)
+        match ctx.custom_payload_send(conn, String(CHANNEL_SERVER_IDENTITY), id_writer.buf) {
+            ok => {},
+            err(e) => {
+                // Vanilla clients do not advertise mezz_config channels; skip quietly.
+                if e.code == STATUS_DENIED { return }
+                if let err(_) = ctx.log(LOG_LEVEL_WARN, "Failed to send mezz_config:server_identity: {e}") {}
+                return
+            },
+        }
+        // 2. Send chunked `mezz_config:server_config_sync` for every registered schema.
+        for i in 0..self.schemas.len() {
+            let schema = self.schemas[i].copy()
+            self.send_schema(ctx, player, schema)
+        }
+    }
+
+    fn send_schema(mut self, ctx: LiveCtx, player: Player, schema: SyncedSchema) {
+        let conn = match ctx.player_connection(player) {
+            ok(c) => c,
+            err(_) => return,
+        }
+        let encoded = encode_sync_payload(schema)
+        if encoded.len() > MAX_REASSEMBLED_LENGTH { return }
+        let msg_id = self.next_msg_id()
+        let fragments = chunk_payload(encoded, msg_id)
+        for frag in fragments {
+            // `SyncPacket.write` writes `FriendlyByteBuf.writeByteArray(byte[])` = VarInt len + bytes.
+            var pkt = WireWriter.new()
+            pkt.byte_array(frag)
+            if let err(e) = ctx.custom_payload_send(conn, String(CHANNEL_SERVER_CONFIG_SYNC), pkt.buf) {
+                if e.code != STATUS_DENIED {
+                    if let err(_) = ctx.log(LOG_LEVEL_WARN, "Failed to send mezz_config:server_config_sync: {e}") {}
+                }
+                return
+            }
+        }
+    }
+
+    fn broadcast_schema(mut self, ctx: LiveCtx, schema: SyncedSchema) {
+        for raw in self.players.copy() {
+            self.send_schema(ctx, Player { raw: raw }, schema.copy())
+        }
+    }
+
+    fn broadcast_all_schemas(mut self, ctx: LiveCtx) {
+        for i in 0..self.schemas.len() {
+            let schema = self.schemas[i].copy()
+            self.broadcast_schema(ctx, schema)
+        }
+    }
+}
+
+/// Encodes `ServerConfigSyncPayload` matching `ServerConfigPayloadCodec.encodeSync`:
+/// Java `DataOutputStream` big-endian format:
+///   modId:           i32_be(utf8_len) + utf8 bytes
+///   configFileName:  i32_be(utf8_len) + utf8 bytes
+///   valueCount:      i32_be(count)
+///   for each value:
+///     categoryName:    i32_be(utf8_len) + utf8 bytes
+///     valueName:       i32_be(utf8_len) + utf8 bytes
+///     serializedValue: i32_be(utf8_len) + utf8 bytes
+fn encode_sync_payload(schema: SyncedSchema) -> List<u8> {
+    var w = WireWriter.new()
+    write_dos_string(mut w, schema.mod_id)
+    write_dos_string(mut w, schema.file_name)
+    w.i32_be(i32.wrap(schema.entries.len()))
+    for entry in schema.entries {
+        write_dos_string(mut w, entry.category)
+        write_dos_string(mut w, entry.name)
+        write_dos_string(mut w, entry.value)
+    }
+    return w.buf
+}
+
+fn write_dos_string(w: mut WireWriter, s: String) {
+    let b = s.to_bytes()
+    w.i32_be(i32.wrap(b.len()))
+    w.raw(b)
+}
+
+/// Splits `data` into `ServerConfigPayloadChunker` v1 fragments:
+///   4 bytes: ASCII "MZCF" (0x4D5A4346)
+///   1 byte:  version = 1
+///   8 bytes: messageId (i64_be, > 0)
+///   4 bytes: fragmentIndex (i32_be, 0-based)
+///   4 bytes: fragmentCount (i32_be, 1..64)
+///   4 bytes: totalLength (i32_be)
+///   N bytes: chunk slice (<= 30720 bytes)
+fn chunk_payload(data: List<u8>, message_id: i64) -> List<List<u8>> {
+    let total = data.len()
+    let raw_count = if total == 0 { 1usize } else { (total + MAX_CHUNK_DATA_LENGTH - 1) / MAX_CHUNK_DATA_LENGTH }
+    let count = if raw_count < 1 { 1usize } else { raw_count }
+    var out = List<List<u8>>()
+    for idx in 0..count {
+        let offset = idx * MAX_CHUNK_DATA_LENGTH
+        let remaining = if total > offset { total - offset } else { 0usize }
+        let chunk_len = if remaining < MAX_CHUNK_DATA_LENGTH { remaining } else { MAX_CHUNK_DATA_LENGTH }
+        var w = WireWriter.new()
+        // Magic "MZCF"
+        w.byte(0x4Du8)
+        w.byte(0x5Au8)
+        w.byte(0x43u8)
+        w.byte(0x46u8)
+        w.byte(CHUNK_ENVELOPE_VERSION)
+        w.i64_be(message_id)
+        w.i32_be(i32.wrap(idx))
+        w.i32_be(i32.wrap(count))
+        w.i32_be(i32.wrap(total))
+        for i in offset..offset + chunk_len {
+            w.byte(data[i])
+        }
+        out.push(w.buf)
+    }
+    return out
+}
+
+fn bool_str(v: bool) -> String {
+    return if v { String("true") } else { String("false") }
+}
+
+fn bytes_to_i64_be(b: List<u8>, off: usize) -> i64 {
+    var v: u64 = 0
+    for i in 0..8usize {
+        v = (v << 8) | u64(b[off + i])
+    }
+    return i64.wrap(v)
+}
+
+fn hex_nibble(c: u8) -> u64? {
+    if c >= 48u8 and c <= 57u8 { return some(u64(c - 48u8)) }
+    if c >= 97u8 and c <= 102u8 { return some(u64(c - 87u8)) }
+    if c >= 65u8 and c <= 70u8 { return some(u64(c - 55u8)) }
+    return none
+}
+
+fn parse_uuid(s: String) -> (i64, i64)? {
+    let b = s.to_bytes()
+    var nibbles = List<u64>()
+    for ch in b {
+        if ch == 45u8 { continue }
+        let n = hex_nibble(ch) else return none
+        nibbles.push(n)
+    }
+    if nibbles.len() != 32 { return none }
+    var most: u64 = 0
+    var least: u64 = 0
+    for i in 0..16usize { most = (most << 4) | nibbles[i] }
+    for i in 16..32usize { least = (least << 4) | nibbles[i] }
+    return some((i64.wrap(most), i64.wrap(least)))
+}
+
+fn format_uuid(most: i64, least: i64) -> String {
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let m = u64.wrap(most)
+    let l = u64.wrap(least)
+    var out = List<u8>()
+    out.reserve(36)
+    for i in 0..16usize {
+        if i == 8 or i == 12 { out.push(45u8) }
+        let shift = u64((15 - i) * 4)
+        out.push(hex[usize.wrap((m >> shift) & 0xFu64)])
+    }
+    out.push(45u8)
+    for i in 0..16usize {
+        if i == 4 { out.push(45u8) }
+        let shift = u64((15 - i) * 4)
+        out.push(hex[usize.wrap((l >> shift) & 0xFu64)])
+    }
+    return String.from_utf8(out) ?? String()
+}

@@ -1,0 +1,1044 @@
+/// Construction Sticks 6.0.0 placement, angel, destruction, and replacement algorithms.
+/// Shared identically between live execution and PacketRequestPreview -> PacketPreviewResult.
+module actions
+
+import calcite.{
+    BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, Entity, GAME_MODE_CREATIVE,
+    LOG_LEVEL_WARN, LiveCtx, LivePlayer, Player, REGISTRY_ITEM, REGISTRY_SOUND_EVENT, SOUND_CATEGORY_BLOCK,
+    Uuid, Vec3, World,
+}
+import std.math.{cos, sin}
+import config.{PluginConfig}
+import stick.{
+    DIR_PLAYER, DIR_TARGET, HeldStick, LOCK_EASTWEST, LOCK_HORIZONTAL, LOCK_NORTHSOUTH,
+    LOCK_VERTICAL, LiveStack, MATCH_ANY, MATCH_EXACT, MATCH_SIMILAR, StickState,
+    UPGRADE_ANGEL, UPGRADE_DESTRUCTION, UPGRADE_REPLACEMENT, item_name_of, wear_stick,
+}
+import undo.{
+    UNDO_KIND_DESTROY, UNDO_KIND_PLACE, UNDO_KIND_REPLACE, UndoBlock, UndoEntry, UndoHistory, can_modify, occupied,
+}
+
+pub struct PlannedAction {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub prev_state: u32
+    pub new_state: u32
+    pub consume_item_id: u32
+    pub drop_item_name: String
+}
+
+pub struct StickJobPlan {
+    pub kind: u32
+    pub actions: List<PlannedAction>
+}
+
+/// Inventory item pool for computing placement budgets without mutating inventory until execute.
+struct ItemPool {
+    pub items: List<(u32, String, i32)> = []
+    pub total: i32 = 0
+}
+
+impl ItemPool {
+    fn add(mut self, id: u32, name: own String, count: i32) {
+        if count <= 0 { return }
+        for i in 0..self.items.len() {
+            if self.items[i].0 == id {
+                self.items[i] = (id, self.items[i].1.copy(), self.items[i].2 + count)
+                self.total += count
+                return
+            }
+        }
+        self.items.push((id, name, count))
+        self.total += count
+    }
+
+    /// Takes 1 item in order (target item first, then similar peers).
+    fn take_ordered(mut self) -> (u32, String)? {
+        for i in 0..self.items.len() {
+            if self.items[i].2 > 0 {
+                let (id, name, c) = (self.items[i].0, self.items[i].1.copy(), self.items[i].2)
+                self.items[i] = (id, name.copy(), c - 1)
+                self.total -= 1
+                return some((id, name))
+            }
+        }
+        return none
+    }
+
+    /// Takes 1 item weighted by remaining count using a deterministic LCG step.
+    fn take_random(mut self, rng: mut u64) -> (u32, String)? {
+        if self.total <= 0 { return none }
+        rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let pick = i32.wrap((rng >> 33) % u64.wrap(self.total))
+        var acc = 0i32
+        for i in 0..self.items.len() {
+            let c = self.items[i].2
+            if c <= 0 { continue }
+            acc += c
+            if pick < acc {
+                let (id, name) = (self.items[i].0, self.items[i].1.copy())
+                self.items[i] = (id, name.copy(), c - 1)
+                self.total -= 1
+                return some((id, name))
+            }
+        }
+        return self.take_ordered()
+    }
+}
+
+/// Computes the exact planned block changes for a block click (used by BOTH preview & execute).
+pub fn compute_block_job(
+    ctx: LiveCtx,
+    world: World,
+    player: Player,
+    lp: LivePlayer,
+    state: StickState,
+    cfg: PluginConfig,
+    clicked: BlockPos,
+    face: u32,
+) -> StickJobPlan {
+    let creative = is_creative(lp)
+    let rem_dur = state.remaining_durability(creative)
+    if (lp.flags & 16u32) == 0 or rem_dur <= 0 or face > 5 {
+        return StickJobPlan { kind: UNDO_KIND_PLACE, actions: [] }
+    }
+
+    if state.selected == UPGRADE_DESTRUCTION {
+        let cap = min_i32(rem_dur, state.tier.destruction)
+        return compute_destruction(ctx, world, player, lp, state, cfg, clicked, face, cap)
+    }
+    if state.selected == UPGRADE_REPLACEMENT {
+        let cap = min_i32(rem_dur, state.tier.limit)
+        return compute_replacement(ctx, world, player, lp, state, cfg, clicked, face, cap, creative)
+    }
+    if state.selected == UPGRADE_ANGEL {
+        let dist = rem_dur.min(state.tier.angel)
+        return compute_angel_block(ctx, world, player, lp, state, cfg, clicked, face, dist, creative)
+    }
+    let cap = min_i32(rem_dur, state.tier.limit)
+    return compute_construction(ctx, world, player, lp, state, cfg, clicked, face, cap, creative)
+}
+
+/// Computes Angel midair placement when right-clicking in air.
+pub fn compute_air_job(
+    ctx: LiveCtx,
+    world: World,
+    player: Player,
+    lp: LivePlayer,
+    state: StickState,
+    cfg: PluginConfig,
+) -> StickJobPlan {
+    var empty = StickJobPlan { kind: UNDO_KIND_PLACE, actions: [] }
+    if (lp.flags & 16u32) == 0 or state.selected != UPGRADE_ANGEL { return empty }
+    let creative = is_creative(lp)
+    if state.remaining_durability(creative) <= 0 or state.tier.angel <= 0 { return empty }
+
+    if not creative and not cfg.angel_falling {
+        let ok(entity) = ctx.live_entity(Entity { raw: lp.entity }) else return empty
+        if entity.fall_distance > 10.0 { return empty }
+    }
+    let (lx, ly, lz) = look_vector(lp.yaw, lp.pitch)
+    let tx = i32.saturate((lp.x + lx * 2.0).floor())
+    let ty = i32.saturate((lp.eye_y + ly * 2.0).floor())
+    let tz = i32.saturate((lp.z + lz * 2.0).floor())
+
+    if not in_world_bounds(ctx, world, ty) or not in_range(lp, tx, tz, cfg.max_range) { return empty }
+    let cur = match ctx.live_block_get(world, tx, ty, tz) {
+        ok(s) => s,
+        err(_) => return empty,
+    }
+    let cur_name = block_id_of_state(ctx, cur)
+    if not can_replace_block(cfg, cur_name, state.replace) { return empty }
+    if not can_modify(ctx, world, player, tx, ty, tz) { return empty }
+
+    var pool = build_pool(ctx, player, String(), state, cfg, creative)
+    var rng = seed_rng(tx, ty, tz)
+    let picked = if state.random { pool.take_random(mut rng) } else { pool.take_ordered() }
+    let (item_id, item_name) = picked else return empty
+    let blk_id = item_to_block_id(item_name.copy())
+    if is_non_placable_block(cfg, blk_id.copy()) { return empty }
+
+    let place_state = resolve_place_state(ctx, blk_id, String(), DIR_PLAYER, lp, face_from_look(lx, ly, lz)) else return empty
+    if collides_with_living(ctx, world, tx, ty, tz, block_id_of_state(ctx, place_state)) { return empty }
+    let ok(true) = ctx.live_survives(world, tx, ty, tz, place_state) else return empty
+
+    empty.actions.push(PlannedAction {
+        x: tx,
+        y: ty,
+        z: tz,
+        prev_state: cur,
+        new_state: place_state,
+        consume_item_id: item_id,
+        drop_item_name: String(),
+    })
+    return empty
+}
+
+/// Executes a planned StickJobPlan: places/breaks/replaces blocks, consumes Survival items,
+/// wears stick durability, swings arm, plays sound, and pushes an UndoEntry.
+pub fn execute_job(
+    ctx: LiveCtx,
+    world: World,
+    player: Player,
+    uuid: Uuid,
+    lp: LivePlayer,
+    held: mut HeldStick,
+    plan: StickJobPlan,
+    cfg: PluginConfig,
+    undo_history: mut UndoHistory,
+) -> i32 {
+    if plan.actions.is_empty() { return 0 }
+    let creative = is_creative(lp)
+    let flags = BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS
+    var undo_blocks = List<UndoBlock>()
+    var done = 0i32
+    var rem = held.state.remaining_durability(creative)
+
+    for act in plan.actions {
+        if rem <= 0 { break }
+
+        let ok(current) = ctx.live_block_get(world, act.x, act.y, act.z) else continue
+        if current != act.prev_state or not can_modify(ctx, world, player, act.x, act.y, act.z) { continue }
+
+        // In Survival, verify & consume the required item before mutating the world.
+        if not creative and act.consume_item_id != 0u32 {
+            if not consume_one_item(ctx, player, act.consume_item_id) {
+                continue
+            }
+        }
+
+        let placed = match ctx.live_block_set(world, act.x, act.y, act.z, act.new_state, flags) {
+            ok(changed) => changed,
+            err(_) => false,
+        }
+        if not placed {
+            // Refund consumed item if placement failed.
+            if not creative and act.consume_item_id != 0u32 {
+                if let err(e) = ctx.live_player_give(player, LiveStack.simple(act.consume_item_id, 1), true) {
+                    if let err(_) = ctx.log(LOG_LEVEL_WARN, "live_player_give failed: {e}") {}
+                }
+            }
+            continue
+        }
+
+        // For replacement mode in Survival, return the replaced block's item to the player.
+        if plan.kind == UNDO_KIND_REPLACE and not creative and not act.drop_item_name.is_empty() {
+            if let ok(entry) = ctx.id_resolve(REGISTRY_ITEM, act.drop_item_name.copy()) {
+                let drop_id = u32.wrap(entry.raw)
+                if drop_id != 0u32 {
+                    if let err(e) = ctx.live_player_give(player, LiveStack.simple(drop_id, 1), true) {
+                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "live_player_give failed: {e}") {}
+                    }
+                }
+            }
+        }
+
+        undo_blocks.push(UndoBlock {
+            x: act.x,
+            y: act.y,
+            z: act.z,
+            prev_state: act.prev_state,
+            new_state: act.new_state,
+            consumed_item_id: if creative { 0u32 } else { act.consume_item_id },
+        })
+        done += 1
+        rem -= 1
+    }
+
+    if done <= 0 { return 0 }
+
+    if not creative and not held.state.has_unbreakable {
+        wear_stick(ctx, mut held.stack, held.state, done)
+        if let err(e) = ctx.live_player_stack_set(player, held.slot, held.stack.encode()) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "Could not save stick wear: {e}") {}
+        } else if held.stack.count <= 0 {
+            if let ok(snd) = ctx.id_resolve(REGISTRY_SOUND_EVENT, String("minecraft:entity.item.break")) {
+                if let err(_) = ctx.live_sound(world, snd, SOUND_CATEGORY_BLOCK, Vec3 { x: lp.x, y: lp.y, z: lp.z }, 0.8f32, 1.0f32, none) {}
+            }
+        }
+    }
+
+    // Play placement/break sound and swing hand.
+    let sound_id = if plan.kind == UNDO_KIND_DESTROY {
+        String("minecraft:block.stone.break")
+    } else {
+        String("minecraft:block.stone.place")
+    }
+    if let ok(snd) = ctx.id_resolve(REGISTRY_SOUND_EVENT, sound_id) {
+        if let err(e) = ctx.live_sound(world, snd, SOUND_CATEGORY_BLOCK, Vec3 { x: lp.x, y: lp.y, z: lp.z }, 1.0f32, 1.0f32, none) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "live_sound failed: {e}") {}
+        }
+    }
+    if let err(e) = ctx.live_entity_swing(Entity { raw: lp.entity }, held.hand, true) {
+        if let err(_) = ctx.log(LOG_LEVEL_WARN, "live_entity_swing failed: {e}") {}
+    }
+
+    // ReplaceSnapshot cannot be undone: the old block has already been paid out.
+    if plan.kind == UNDO_KIND_REPLACE { return done }
+    undo_history.record(uuid, UndoEntry {
+        world: world.raw,
+        kind: plan.kind,
+        blocks: undo_blocks,
+    }, cfg.undo_history)
+
+    return done
+}
+
+// --- Action: Construction (default) ------------------------------------------
+
+fn compute_construction(
+    ctx: LiveCtx,
+    world: World,
+    player: Player,
+    lp: LivePlayer,
+    state: StickState,
+    cfg: PluginConfig,
+    clicked: BlockPos,
+    face: u32,
+    limit: i32,
+    creative: bool,
+) -> StickJobPlan {
+    var plan = StickJobPlan { kind: UNDO_KIND_PLACE, actions: [] }
+    if limit <= 0 { return plan }
+
+    let base_state = match ctx.live_block_get(world, clicked.x, clicked.y, clicked.z) {
+        ok(s) => s,
+        err(_) => return plan,
+    }
+    let ok(base_full) = ctx.block_state_name(base_state) else return plan
+    let base_id = strip_props(base_full.copy())
+    if is_air(base_id.copy()) or base_id.is_empty() {
+        return plan
+    }
+
+    // A lock only applies on faces containing its axis.
+    if not face_seed_allowed(face, state) {
+        return plan
+    }
+
+    let (fx, fy, fz) = face_offset(face)
+    let start = BlockPos { x: clicked.x + fx, y: clicked.y + fy, z: clicked.z + fz }
+
+    let target_item_name = block_to_item_id(base_id.copy())
+    var pool = build_pool(ctx, player, target_item_name, state, cfg, creative)
+    if pool.total <= 0 {
+        return plan
+    }
+
+    var queue: List<BlockPos> = [start]
+    var head = 0usize
+    var visited = Set<String>()
+    var rng = seed_rng(clicked.x, clicked.y, clicked.z)
+    let ok(world_info) = ctx.live_world(world) else return plan
+    let min_y = world_info.min_y
+    let max_y = min_y + world_info.height
+
+    while head < queue.len() and i32.wrap(plan.actions.len()) < limit {
+        let p = queue[head]
+        head += 1
+
+        if p.y < min_y or p.y >= max_y { continue }
+        if not in_range(lp, p.x, p.z, cfg.max_range) { continue }
+
+        let key = pos_key(p)
+        if visited.contains(key.copy()) { continue }
+
+        // Supporting block behind `p` in the opposite direction of `face`.
+        let sup_state = match ctx.live_block_get(world, p.x - fx, p.y - fy, p.z - fz) {
+            ok(s) => s,
+            err(_) => continue,
+        }
+        let ok(sup_full) = ctx.block_state_name(sup_state) else continue
+        let sup_id = strip_props(sup_full.copy())
+        if not blocks_match(base_id.copy(), sup_id, state.match_mode, cfg) {
+            continue
+        }
+
+        visited.insert(key)
+
+        // Check destination block at `p` is replaceable/air.
+        let cur_state = match ctx.live_block_get(world, p.x, p.y, p.z) {
+            ok(s) => s,
+            err(_) => continue,
+        }
+        let cur_id = block_id_of_state(ctx, cur_state)
+        if not can_replace_block(cfg, cur_id, state.replace) { continue }
+        if not can_modify(ctx, world, player, p.x, p.y, p.z) { continue }
+
+        let picked = if state.random { pool.take_random(mut rng) } else { pool.take_ordered() }
+        let (item_id, item_name) = picked else break
+        let place_block_id = item_to_block_id(item_name.copy())
+        if is_non_placable_block(cfg, place_block_id.copy()) { continue }
+
+        let place_state = resolve_place_state(ctx, place_block_id.copy(), sup_full, state.direction, lp, face) else continue
+        if collides_with_living(ctx, world, p.x, p.y, p.z, place_block_id) { continue }
+        let ok(true) = ctx.live_survives(world, p.x, p.y, p.z, place_state) else continue
+
+        plan.actions.push(PlannedAction {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            prev_state: cur_state,
+            new_state: place_state,
+            consume_item_id: item_id,
+            drop_item_name: String(),
+        })
+
+        push_plane_neighbors(mut queue, p, face, state)
+    }
+    return plan
+}
+
+// --- Action: Angel (block click) ---------------------------------------------
+
+fn compute_angel_block(
+    ctx: LiveCtx,
+    world: World,
+    player: Player,
+    lp: LivePlayer,
+    state: StickState,
+    cfg: PluginConfig,
+    clicked: BlockPos,
+    face: u32,
+    max_dist: i32,
+    creative: bool,
+) -> StickJobPlan {
+    var plan = StickJobPlan { kind: UNDO_KIND_PLACE, actions: [] }
+    if max_dist <= 0 { return plan }
+
+    let base_state = match ctx.live_block_get(world, clicked.x, clicked.y, clicked.z) {
+        ok(s) => s,
+        err(_) => return plan,
+    }
+    let ok(base_full) = ctx.block_state_name(base_state) else return plan
+    let base_id = strip_props(base_full.copy())
+    if is_air(base_id.copy()) or base_id.is_empty() {
+        return plan
+    }
+
+    let target_item_name = block_to_item_id(base_id.copy())
+    var pool = build_pool(ctx, player, target_item_name, state, cfg, creative)
+    if pool.total <= 0 { return plan }
+
+    let (fx, fy, fz) = face_offset(face)
+    var cur_x = clicked.x
+    var cur_y = clicked.y
+    var cur_z = clicked.z
+    var rng = seed_rng(clicked.x, clicked.y, clicked.z)
+
+    for _ in 0..max_dist {
+        // Step in opposite direction of clicked face (behind the block!).
+        cur_x -= fx
+        cur_y -= fy
+        cur_z -= fz
+        if not in_world_bounds(ctx, world, cur_y) { break }
+        if not in_range(lp, cur_x, cur_z, cfg.max_range) { continue }
+        let cur_state = match ctx.live_block_get(world, cur_x, cur_y, cur_z) {
+            ok(s) => s,
+            err(_) => break,
+        }
+        let cur_id = block_id_of_state(ctx, cur_state)
+        if not can_replace_block(cfg, cur_id, state.replace) { continue }
+        if not can_modify(ctx, world, player, cur_x, cur_y, cur_z) { continue }
+
+        let picked = if state.random { pool.take_random(mut rng) } else { pool.take_ordered() }
+        let (item_id, item_name) = picked else break
+        let place_block_id = item_to_block_id(item_name.copy())
+        if is_non_placable_block(cfg, place_block_id.copy()) { break }
+
+        let place_state = resolve_place_state(ctx, place_block_id.copy(), base_full, state.direction, lp, face) else continue
+        if collides_with_living(ctx, world, cur_x, cur_y, cur_z, place_block_id) { continue }
+        let ok(true) = ctx.live_survives(world, cur_x, cur_y, cur_z, place_state) else continue
+
+        plan.actions.push(PlannedAction {
+            x: cur_x,
+            y: cur_y,
+            z: cur_z,
+            prev_state: cur_state,
+            new_state: place_state,
+            consume_item_id: item_id,
+            drop_item_name: String(),
+        })
+        break
+    }
+    return plan
+}
+
+// --- Action: Destruction -----------------------------------------------------
+
+fn compute_destruction(
+    ctx: LiveCtx,
+    world: World,
+    player: Player,
+    lp: LivePlayer,
+    state: StickState,
+    cfg: PluginConfig,
+    clicked: BlockPos,
+    face: u32,
+    limit: i32,
+) -> StickJobPlan {
+    var plan = StickJobPlan { kind: UNDO_KIND_DESTROY, actions: [] }
+    if limit <= 0 { return plan }
+
+    let ok(air_state) = ctx.block_state_resolve(String("minecraft:air")) else return plan
+    let base_state = match ctx.live_block_get(world, clicked.x, clicked.y, clicked.z) {
+        ok(s) => s,
+        err(_) => return plan,
+    }
+    let base_id = block_id_of_state(ctx, base_state)
+    if is_air(base_id.copy()) or is_protected_block(cfg, base_id.copy()) {
+        return plan
+    }
+    if not face_seed_allowed(face, state) {
+        return plan
+    }
+
+    var queue: List<BlockPos> = [clicked]
+    var head = 0usize
+    var visited = Set<String>()
+
+    while head < queue.len() and i32.wrap(plan.actions.len()) < limit {
+        let p = queue[head]
+        head += 1
+
+        if not in_range(lp, p.x, p.z, cfg.max_range) { continue }
+        let key = pos_key(p)
+        if visited.contains(key.copy()) { continue }
+
+        let cur_state = match ctx.live_block_get(world, p.x, p.y, p.z) {
+            ok(s) => s,
+            err(_) => continue,
+        }
+        let cur_id = block_id_of_state(ctx, cur_state)
+        if is_air(cur_id.copy()) or is_protected_block(cfg, cur_id.copy()) { continue }
+        if not blocks_match(base_id.copy(), cur_id, state.match_mode, cfg) { continue }
+        if not can_modify(ctx, world, player, p.x, p.y, p.z) { continue }
+
+        let (fx, fy, fz) = face_offset(face)
+        let ok(front) = ctx.live_block_get(world, p.x + fx, p.y + fy, p.z + fz) else continue
+        if not can_replace_block(cfg, block_id_of_state(ctx, front), true) { continue }
+        visited.insert(key)
+        plan.actions.push(PlannedAction {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            prev_state: cur_state,
+            new_state: air_state,
+            consume_item_id: 0u32,
+            drop_item_name: String(),
+        })
+        push_plane_neighbors(mut queue, p, face, state)
+    }
+    return plan
+}
+
+// --- Action: Replacement -----------------------------------------------------
+
+fn compute_replacement(
+    ctx: LiveCtx,
+    world: World,
+    player: Player,
+    lp: LivePlayer,
+    state: StickState,
+    cfg: PluginConfig,
+    clicked: BlockPos,
+    face: u32,
+    limit: i32,
+    creative: bool,
+) -> StickJobPlan {
+    var plan = StickJobPlan { kind: UNDO_KIND_REPLACE, actions: [] }
+    if limit <= 0 { return plan }
+
+    // Replacement core requires a block item in offhand (slot 40).
+    let off_bytes = match ctx.live_player_stack(player, 40u32) {
+        ok(b) => b,
+        err(_) => return plan,
+    }
+    let off_stack = LiveStack.decode(off_bytes) else return plan
+    let off_item_name = item_name_of(ctx, off_stack.item_id) else return plan
+    let new_block_id = item_to_block_id(off_item_name.copy())
+    if is_air(new_block_id.copy()) or is_non_placable_block(cfg, new_block_id.copy()) { return plan }
+    let ok(default_new_state) = ctx.block_state_resolve(new_block_id.copy()) else return plan
+
+    let base_state = match ctx.live_block_get(world, clicked.x, clicked.y, clicked.z) {
+        ok(s) => s,
+        err(_) => return plan,
+    }
+    let base_id = block_id_of_state(ctx, base_state)
+    if is_air(base_id.copy()) or base_id == new_block_id or is_protected_block(cfg, base_id.copy()) {
+        return plan
+    }
+    if not face_seed_allowed(face, state) {
+        return plan
+    }
+
+    var available = if creative {
+        limit
+    } else {
+        count_item_in_inventory(ctx, player, off_stack.item_id)
+    }
+    if available <= 0 { return plan }
+
+    var queue: List<BlockPos> = [clicked]
+    var head = 0usize
+    var visited = Set<String>()
+
+    while head < queue.len() and i32.wrap(plan.actions.len()) < limit and available > 0 {
+        let p = queue[head]
+        head += 1
+
+        if not in_range(lp, p.x, p.z, cfg.max_range) { continue }
+        let key = pos_key(p)
+        if visited.contains(key.copy()) { continue }
+
+        let cur_state = match ctx.live_block_get(world, p.x, p.y, p.z) {
+            ok(s) => s,
+            err(_) => continue,
+        }
+        let ok(cur_full) = ctx.block_state_name(cur_state) else continue
+        let cur_id = strip_props(cur_full.copy())
+        if cur_full.contains("waterlogged=true") or is_air(cur_id.copy()) or cur_id == new_block_id or is_protected_block(cfg, cur_id.copy()) { continue }
+        if not blocks_match(base_id.copy(), cur_id.copy(), state.match_mode, cfg) { continue }
+        if not can_modify(ctx, world, player, p.x, p.y, p.z) { continue }
+
+        visited.insert(key)
+        let target_state = default_new_state
+        if collides_with_living(ctx, world, p.x, p.y, p.z, new_block_id) { continue }
+        let ok(true) = ctx.live_survives(world, p.x, p.y, p.z, target_state) else continue
+        plan.actions.push(PlannedAction {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            prev_state: cur_state,
+            new_state: target_state,
+            consume_item_id: off_stack.item_id,
+            drop_item_name: block_to_item_id(cur_id),
+        })
+        if not creative { available -= 1 }
+        push_plane_neighbors(mut queue, p, face, state)
+    }
+    return plan
+}
+
+// --- BFS face-plane neighbor expansion (exact ActionConstruction parity) -----
+
+fn face_seed_allowed(face: u32, state: StickState) -> bool {
+    if face == 0u32 or face == 1u32 {
+        return state.test_lock(LOCK_NORTHSOUTH) or state.test_lock(LOCK_EASTWEST)
+    }
+    return state.test_lock(LOCK_HORIZONTAL) or state.test_lock(LOCK_VERTICAL)
+}
+
+fn push_plane_neighbors(queue: mut List<BlockPos>, p: BlockPos, face: u32, state: StickState) {
+    if face == 0u32 or face == 1u32 {
+        // UP / DOWN face: plane is X/Z
+        let ns = state.test_lock(LOCK_NORTHSOUTH)
+        let ew = state.test_lock(LOCK_EASTWEST)
+        if ns {
+            queue.push(BlockPos { x: p.x, y: p.y, z: p.z - 1 })
+            queue.push(BlockPos { x: p.x, y: p.y, z: p.z + 1 })
+        }
+        if ew {
+            queue.push(BlockPos { x: p.x + 1, y: p.y, z: p.z })
+            queue.push(BlockPos { x: p.x - 1, y: p.y, z: p.z })
+        }
+        if ns and ew {
+            queue.push(BlockPos { x: p.x + 1, y: p.y, z: p.z - 1 })
+            queue.push(BlockPos { x: p.x - 1, y: p.y, z: p.z - 1 })
+            queue.push(BlockPos { x: p.x + 1, y: p.y, z: p.z + 1 })
+            queue.push(BlockPos { x: p.x - 1, y: p.y, z: p.z + 1 })
+        }
+    } else if face == 2u32 or face == 3u32 {
+        // NORTH / SOUTH face: plane is X/Y
+        let horiz = state.test_lock(LOCK_HORIZONTAL)
+        let vert = state.test_lock(LOCK_VERTICAL)
+        if horiz {
+            queue.push(BlockPos { x: p.x + 1, y: p.y, z: p.z })
+            queue.push(BlockPos { x: p.x - 1, y: p.y, z: p.z })
+        }
+        if vert {
+            queue.push(BlockPos { x: p.x, y: p.y + 1, z: p.z })
+            queue.push(BlockPos { x: p.x, y: p.y - 1, z: p.z })
+        }
+        if horiz and vert {
+            queue.push(BlockPos { x: p.x + 1, y: p.y + 1, z: p.z })
+            queue.push(BlockPos { x: p.x - 1, y: p.y + 1, z: p.z })
+            queue.push(BlockPos { x: p.x + 1, y: p.y - 1, z: p.z })
+            queue.push(BlockPos { x: p.x - 1, y: p.y - 1, z: p.z })
+        }
+    } else {
+        // WEST / EAST face: plane is Z/Y
+        let horiz = state.test_lock(LOCK_HORIZONTAL)
+        let vert = state.test_lock(LOCK_VERTICAL)
+        if horiz {
+            queue.push(BlockPos { x: p.x, y: p.y, z: p.z - 1 })
+            queue.push(BlockPos { x: p.x, y: p.y, z: p.z + 1 })
+        }
+        if vert {
+            queue.push(BlockPos { x: p.x, y: p.y + 1, z: p.z })
+            queue.push(BlockPos { x: p.x, y: p.y - 1, z: p.z })
+        }
+        if horiz and vert {
+            queue.push(BlockPos { x: p.x, y: p.y + 1, z: p.z - 1 })
+            queue.push(BlockPos { x: p.x, y: p.y + 1, z: p.z + 1 })
+            queue.push(BlockPos { x: p.x, y: p.y - 1, z: p.z - 1 })
+            queue.push(BlockPos { x: p.x, y: p.y - 1, z: p.z + 1 })
+        }
+    }
+}
+
+// --- Inventory supply & consumption ------------------------------------------
+
+/// Random supply draws from the hotbar and offhand using the full inventory
+/// count of each distinct block. Otherwise an offhand block overrides the target.
+fn build_pool(
+    ctx: LiveCtx,
+    player: Player,
+    target: String,
+    state: StickState,
+    cfg: PluginConfig,
+    creative: bool,
+) -> ItemPool {
+    var pool = ItemPool {}
+    var wanted = List<String>()
+    for slot in [40u32, 0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32] {
+        if slot != 40 and not state.random { break }
+        let ok(bytes) = ctx.live_player_stack(player, slot) else continue
+        let st = LiveStack.decode(bytes) else continue
+        let name = item_name_of(ctx, st.item_id) else continue
+        if wanted.contains(name.copy()) { continue }
+        let block = item_to_block_id(name)
+        if is_air(block) or is_non_placable_block(cfg, block) { continue }
+        if let err(_) = ctx.block_state_resolve(block) { continue }
+        wanted.push(name)
+    }
+    if wanted.is_empty() and not state.random and not target.is_empty() {
+        wanted.push(target.copy())
+        if state.match_mode != MATCH_EXACT {
+            for peer in cfg.similar_peers(item_to_block_id(target)) {
+                let name = block_to_item_id(peer)
+                if not wanted.contains(name.copy()) { wanted.push(name) }
+            }
+        }
+    }
+    for name in wanted {
+        let ok(entry) = ctx.id_resolve(REGISTRY_ITEM, name) else continue
+        let id = u32.wrap(entry.raw)
+        let count = if creative { 1000000 } else { count_item_in_inventory(ctx, player, id) }
+        pool.add(id, name.copy(), count)
+    }
+    return pool
+}
+
+pub fn count_item_in_inventory(ctx: LiveCtx, player: Player, item_id: u32) -> i32 {
+    var total = 0i32
+    for slot in 0u32..36u32 {
+        if let ok(bytes) = ctx.live_player_stack(player, slot) {
+            if let st = LiveStack.decode(bytes) {
+                if st.item_id == item_id and st.components.is_empty() { total += st.count }
+            }
+        }
+    }
+    if let ok(bytes) = ctx.live_player_stack(player, 40u32) {
+        if let st = LiveStack.decode(bytes) {
+            if st.item_id == item_id and st.components.is_empty() { total += st.count }
+        }
+    }
+    return total
+}
+
+/// Consumes 1 item with runtime `item_id` from main inventory (9..35), then hotbar (0..8), then offhand (40).
+pub fn consume_one_item(ctx: LiveCtx, player: Player, item_id: u32) -> bool {
+    // Prefer taking from main inventory first so hotbar stacks stay full as long as possible.
+    for slot in 9u32..36u32 {
+        if try_decrement_slot(ctx, player, slot, item_id) { return true }
+    }
+    for slot in 0u32..9u32 {
+        if try_decrement_slot(ctx, player, slot, item_id) { return true }
+    }
+    return try_decrement_slot(ctx, player, 40u32, item_id)
+}
+
+fn try_decrement_slot(ctx: LiveCtx, player: Player, slot: u32, item_id: u32) -> bool {
+    let bytes = match ctx.live_player_stack(player, slot) {
+        ok(b) => b,
+        err(_) => return false,
+    }
+    var st = LiveStack.decode(bytes) else return false
+    if st.item_id != item_id or not st.components.is_empty() { return false }
+    st.count -= 1
+    return match ctx.live_player_stack_set(player, slot, st.encode()) {
+        ok => true,
+        err(_) => false,
+    }
+}
+
+// --- Block state orientation & matching helpers ------------------------------
+
+fn resolve_place_state(
+    ctx: LiveCtx,
+    block_id: String,
+    supporting_full: String,
+    direction_mode: i32,
+    lp: LivePlayer,
+    face: u32,
+) -> u32? {
+    let base_state = match ctx.block_state_resolve(block_id.copy()) {
+        ok(s) => s,
+        err(_) => return none,
+    }
+    let ok(default_full) = ctx.block_state_name(base_state) else return none
+    let default_props = parse_props(default_full)
+    if default_props.is_empty() {
+        return some(base_state)
+    }
+
+    var target_props = default_props.copy()
+    if direction_mode == DIR_TARGET and not supporting_full.is_empty() {
+        let sup_props = parse_props(supporting_full)
+        let copy_keys: List<str> = ["facing", "axis", "half", "shape", "rotation"]
+        for k in copy_keys {
+            let ks = String(k)
+            if target_props.contains(ks.copy()) {
+                if let val = sup_props.find(ks.copy()) {
+                    target_props.insert(ks, val.copy())
+                }
+            }
+        }
+        // Copy slab `type` when it's `top` or `bottom` (never `double`).
+        if target_props.contains(String("type")) {
+            if let val = sup_props.find(String("type")) {
+                if val == "top" or val == "bottom" {
+                    target_props.insert(String("type"), val.copy())
+                }
+            }
+        }
+    } else if direction_mode == DIR_PLAYER {
+        let player_dir = horizontal_facing_from_yaw(lp.yaw)
+        let opp_dir = opposite_horiz(player_dir.copy())
+        if target_props.contains(String("facing")) {
+            let facing = if block_id.ends_with("_stairs") { player_dir } else { opp_dir }
+            target_props.insert(String("facing"), facing)
+        }
+        if target_props.contains(String("axis")) {
+            target_props.insert(String("axis"), axis_for_face(face))
+        }
+    }
+
+    let built = format_state(block_id, target_props)
+    if let ok(resolved) = ctx.block_state_resolve(built) {
+        return some(resolved)
+    }
+    return some(base_state)
+}
+
+fn parse_props(full: String) -> LinkedMap<String, String> {
+    var out = LinkedMap<String, String>()
+    let (_, rest) = full.split_once("[") else return out
+    let trimmed = rest.trim_suffix("]")
+    for pair in trimmed.split(",") {
+        if let (k, v) = pair.split_once("=") {
+            out.insert(k.copy(), v.copy())
+        }
+    }
+    return out
+}
+
+fn format_state(block_id: String, props: LinkedMap<String, String>) -> String {
+    if props.is_empty() { return block_id.copy() }
+    var parts = List<String>()
+    for (k, v) in props {
+        parts.push("{k}={v}")
+    }
+    return "{block_id}[{parts.join(",")}]"
+}
+
+pub fn strip_props(full: String) -> String {
+    if let (id, _) = full.split_once("[") {
+        return id
+    }
+    return full.copy()
+}
+
+pub fn block_id_of_state(ctx: LiveCtx, state: u32) -> String {
+    let ok(full) = ctx.block_state_name(state) else return String()
+    return strip_props(full)
+}
+
+fn blocks_match(base_id: String, candidate_id: String, match_mode: i32, cfg: PluginConfig) -> bool {
+    if base_id.is_empty() or candidate_id.is_empty() { return false }
+    if match_mode == MATCH_EXACT {
+        return base_id == candidate_id
+    }
+    if match_mode == MATCH_SIMILAR {
+        if is_air(base_id.copy()) or is_air(candidate_id.copy()) { return false }
+        return cfg.are_similar(base_id, candidate_id)
+    }
+    if match_mode == MATCH_ANY {
+        return not is_air(base_id) and not is_air(candidate_id)
+    }
+    return base_id == candidate_id
+}
+
+pub fn is_air(id: String) -> bool {
+    return id == "minecraft:air" or id == "minecraft:cave_air" or id == "minecraft:void_air"
+}
+
+fn can_replace_block(cfg: PluginConfig, id: String, replace_opt: bool) -> bool {
+    if is_air(id) { return true }
+    if not replace_opt or is_non_placable_block(cfg, id) { return false }
+    return cfg.replaceable.contains(id) and not cfg.non_replaceable.contains(id)
+}
+
+/// Blocks that must never be placed by a Construction Stick.
+fn is_non_placable_block(cfg: PluginConfig, id: String) -> bool {
+    if id.is_empty() or cfg.non_placable.contains(id) or id.starts_with("securitycraft:") or id.starts_with("gravestone:") { return true }
+    return match id {
+        "minecraft:bedrock" | "minecraft:barrier" | "minecraft:command_block" | "minecraft:chain_command_block" => true,
+        "minecraft:repeating_command_block" | "minecraft:structure_block" | "minecraft:jigsaw" => true,
+        "minecraft:end_portal" | "minecraft:end_portal_frame" | "minecraft:end_gateway" | "minecraft:nether_portal" => true,
+        "minecraft:light" | "minecraft:structure_void" | "minecraft:moving_piston" | "minecraft:piston_head" => true,
+        "minecraft:spawner" | "minecraft:trial_spawner" | "minecraft:vault" => true,
+        _ => false,
+    }
+}
+
+/// Blocks that must never be broken/swapped by Destruction or Replacement cores
+/// (unbreakables, obsidian, block entities with ownership such as SecurityCraft).
+fn is_protected_block(cfg: PluginConfig, id: String) -> bool {
+    if is_non_placable_block(cfg, id) or cfg.non_replaceable.contains(id) { return true }
+    return match id {
+        "minecraft:obsidian" | "minecraft:crying_obsidian" | "minecraft:reinforced_deepslate" => true,
+        "minecraft:respawn_anchor" | "minecraft:netherite_block" | "minecraft:ancient_debris" => true,
+        "minecraft:water" | "minecraft:lava" | "minecraft:chest" | "minecraft:trapped_chest" => true,
+        "minecraft:ender_chest" | "minecraft:barrel" | "minecraft:shulker_box" => true,
+        "minecraft:beacon" | "minecraft:enchanting_table" => true,
+        _ => id.ends_with("_shulker_box"),
+    }
+}
+
+fn block_to_item_id(block_id: String) -> String {
+    return match block_id {
+        "minecraft:redstone_wire" => String("minecraft:redstone"),
+        "minecraft:farmland" | "minecraft:dirt_path" => String("minecraft:dirt"),
+        "minecraft:wall_torch" => String("minecraft:torch"),
+        "minecraft:soul_wall_torch" => String("minecraft:soul_torch"),
+        "minecraft:redstone_wall_torch" => String("minecraft:redstone_torch"),
+        "minecraft:copper_wall_torch" => String("minecraft:copper_torch"),
+        "minecraft:tripwire" => String("minecraft:string"),
+        _ => block_id.copy(),
+    }
+}
+
+fn item_to_block_id(item_id: String) -> String {
+    return match item_id {
+        "minecraft:redstone" => String("minecraft:redstone_wire"),
+        "minecraft:string" => String("minecraft:tripwire"),
+        _ => item_id.copy(),
+    }
+}
+
+fn in_world_bounds(ctx: LiveCtx, world: World, y: i32) -> bool {
+    return match ctx.live_world(world) {
+        ok(w) => y >= w.min_y and y < w.min_y + w.height,
+        err(_) => false,
+    }
+}
+
+fn in_range(lp: LivePlayer, x: i32, z: i32, max_range: i32) -> bool {
+    if max_range <= 0 { return true }
+    let dx = abs_i32(x - i32.saturate(lp.x.floor()))
+    let dz = abs_i32(z - i32.saturate(lp.z.floor()))
+    return dx <= max_range and dz <= max_range
+}
+
+fn collides_with_living(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32, block_id: String) -> bool {
+    if block_id.ends_with("_carpet") or block_id.ends_with("torch") or block_id.ends_with("_rail") or block_id.ends_with("_button") {
+        return false
+    }
+    return occupied(ctx, world, x, y, z)
+}
+
+pub fn face_offset(face: u32) -> (i32, i32, i32) {
+    return match face {
+        0u32 => (0, -1, 0),
+        1u32 => (0, 1, 0),
+        2u32 => (0, 0, -1),
+        3u32 => (0, 0, 1),
+        4u32 => (-1, 0, 0),
+        5u32 => (1, 0, 0),
+        _ => (0, 1, 0),
+    }
+}
+
+fn look_vector(yaw_deg: f32, pitch_deg: f32) -> (f64, f64, f64) {
+    let rad = 0.017453292519943295
+    let pitch = f64(pitch_deg) * rad
+    let yaw = f64(yaw_deg) * rad
+    let cp = cos(pitch)
+    let x = -(sin(yaw)) * cp
+    let y = -(sin(pitch))
+    let z = cos(yaw) * cp
+    return (x, y, z)
+}
+
+fn face_from_look(lx: f64, ly: f64, lz: f64) -> u32 {
+    let ax = if lx < 0.0 { -lx } else { lx }
+    let ay = if ly < 0.0 { -ly } else { ly }
+    let az = if lz < 0.0 { -lz } else { lz }
+    if ay >= ax and ay >= az {
+        return if ly >= 0.0 { 1u32 } else { 0u32 }
+    }
+    if ax >= az {
+        return if lx >= 0.0 { 5u32 } else { 4u32 }
+    }
+    return if lz >= 0.0 { 3u32 } else { 2u32 }
+}
+
+fn horizontal_facing_from_yaw(yaw_deg: f32) -> String {
+    let yaw = f64(yaw_deg)
+    let y = yaw - (yaw / 360.0).floor() * 360.0
+    if y >= 45.0 and y < 135.0 { return String("west") }
+    if y >= 135.0 and y < 225.0 { return String("north") }
+    if y >= 225.0 and y < 315.0 { return String("east") }
+    return String("south")
+}
+
+fn opposite_horiz(dir: String) -> String {
+    return match dir {
+        "north" => String("south"),
+        "south" => String("north"),
+        "east" => String("west"),
+        "west" => String("east"),
+        _ => String("north"),
+    }
+}
+
+fn axis_for_face(face: u32) -> String {
+    return match face {
+        0u32 | 1u32 => String("y"),
+        2u32 | 3u32 => String("z"),
+        _ => String("x"),
+    }
+}
+
+fn is_creative(lp: LivePlayer) -> bool {
+    return lp.game_mode == GAME_MODE_CREATIVE or (lp.flags & 32u32) != 0
+}
+
+fn pos_key(p: BlockPos) -> String {
+    return "{p.x},{p.y},{p.z}"
+}
+
+fn seed_rng(x: i32, y: i32, z: i32) -> u64 {
+    return (u64.wrap(i64(x)).wrapping_mul(73856093u64)) ^ (u64.wrap(i64(y)).wrapping_mul(19349663u64)) ^ (u64.wrap(i64(z)).wrapping_mul(83492791u64)) ^ 0x9E3779B97F4A7C15u64
+}
+
+fn min_i32(a: i32, b: i32) -> i32 {
+    return if a < b { a } else { b }
+}
+
+fn abs_i32(v: i32) -> i32 {
+    return if v < 0 { -v } else { v }
+}

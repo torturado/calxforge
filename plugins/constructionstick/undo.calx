@@ -1,0 +1,211 @@
+/// Per-player undo history, PacketUndoBlocks encoding, and block restoration/item refunds.
+module undo
+
+import calcite.{
+    Aabb, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, Connection, GAME_MODE_CREATIVE,
+    LOG_LEVEL_WARN, LiveCtx, LivePlayer, Player, REGISTRY_SOUND_EVENT, STATUS_NOT_FOUND, SOUND_CATEGORY_PLAYER, Uuid, Vec3, World,
+}
+import common.{WireWriter}
+import stick.{LiveStack}
+
+pub const CHANNEL_UNDO_BLOCKS: str = "constructionstick:undo_blocks"
+
+pub const UNDO_KIND_PLACE: u32 = 0
+pub const UNDO_KIND_DESTROY: u32 = 1
+pub const UNDO_KIND_REPLACE: u32 = 2
+
+pub struct UndoBlock {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub prev_state: u32
+    pub new_state: u32
+    pub consumed_item_id: u32
+}
+
+pub struct UndoEntry {
+    pub world: u64
+    pub kind: u32
+    pub blocks: List<UndoBlock>
+}
+
+pub struct PlayerUndo {
+    pub active: bool = false
+    pub entries: List<UndoEntry> = []
+}
+
+pub struct UndoHistory {
+    pub by_player: Map<String, PlayerUndo> = Map<String, PlayerUndo>()
+}
+
+impl UndoHistory {
+    pub fn new() -> UndoHistory {
+        return UndoHistory { by_player: Map<String, PlayerUndo>() }
+    }
+
+    fn key_of(uuid: Uuid) -> String {
+        return "{uuid.most}:{uuid.least}"
+    }
+
+    pub fn remove_player(mut self, uuid: Uuid) {
+        let k = UndoHistory.key_of(uuid)
+        _ = self.by_player.remove(k)
+    }
+
+    pub fn is_active(self, uuid: Uuid) -> bool {
+        let k = UndoHistory.key_of(uuid)
+        if let entry = self.by_player.find(k) {
+            return entry.active
+        }
+        return false
+    }
+
+    pub fn record(mut self, uuid: Uuid, entry: own UndoEntry, max_entries: i32) {
+        if entry.blocks.is_empty() or max_entries <= 0 { return }
+        let k = UndoHistory.key_of(uuid)
+        var state = self.by_player.remove(k.copy()) ?? PlayerUndo {}
+        state.entries.push(entry)
+        while i32.wrap(state.entries.len()) > max_entries {
+            _ = state.entries.remove(0)
+        }
+        self.by_player.insert(k, state)
+    }
+
+    /// Handles C2S PacketQueryUndo: updates active flag and sends S2C PacketUndoBlocks.
+    pub fn update_client(mut self, ctx: LiveCtx, uuid: Uuid, lp: LivePlayer, pressed: bool) {
+        let k = UndoHistory.key_of(uuid)
+        var state = self.by_player.remove(k.copy()) ?? PlayerUndo {}
+        state.active = pressed
+        let positions = latest_positions(state, lp.world)
+        self.by_player.insert(k, state)
+        send_undo_blocks(ctx, Connection { raw: lp.connection }, positions)
+    }
+
+    /// Undoes the player's latest entry. When `check_pos` is `some(pos)`, requires `pos` to be
+    /// within 3.0 blocks of at least one block in the entry (matching Construction Sticks' click-undo).
+    pub fn undo_latest(mut self, ctx: LiveCtx, player: Player, uuid: Uuid, lp: LivePlayer, check_pos: BlockPos?) -> i32 {
+        let k = UndoHistory.key_of(uuid)
+        if (lp.flags & 16u32) == 0 { return 0 }
+        let entry = if let state = self.by_player.find(k.copy()) {
+            if state.entries.is_empty() { return 0 }
+            state.entries[state.entries.len() - 1].copy()
+        } else { return 0 }
+        if entry.world != lp.world { return 0 }
+        if let click = check_pos {
+            if not within_range(entry.blocks, click) { return 0 }
+        }
+        let world = World { raw: entry.world }
+        let creative = lp.game_mode == GAME_MODE_CREATIVE or (lp.flags & 32u32) != 0
+
+        // Reject stale or guarded snapshots as a group, even in creative.
+        for b in entry.blocks {
+            if not can_modify(ctx, world, player, b.x, b.y, b.z) { return 0 }
+            let ok(cur) = ctx.live_block_get(world, b.x, b.y, b.z) else return 0
+            if cur != b.new_state { return 0 }
+            if entry.kind == UNDO_KIND_DESTROY and occupied(ctx, world, b.x, b.y, b.z) { return 0 }
+        }
+
+        let flags = BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS
+        var restored = 0i32
+        var pending = List<UndoBlock>()
+        for b in entry.blocks {
+            // Neighbor updates from the previous block can change the next one.
+            let unchanged = if let ok(cur) = ctx.live_block_get(world, b.x, b.y, b.z) {
+                cur == b.new_state
+            } else { false }
+            if unchanged and can_modify(ctx, world, player, b.x, b.y, b.z) {
+                if let ok(true) = ctx.live_block_set(world, b.x, b.y, b.z, b.prev_state, flags) {
+                    restored += 1
+                    if not creative and b.consumed_item_id != 0u32 {
+                        if let err(e) = ctx.live_player_give(player, LiveStack.simple(b.consumed_item_id, 1), true) {
+                            if let err(_) = ctx.log(LOG_LEVEL_WARN, "Undo refund failed: {e}") {}
+                        }
+                    }
+                    continue
+                }
+            }
+            pending.push(b)
+        }
+
+        var state = self.by_player.remove(k.copy()) else return restored
+        _ = state.entries.pop()
+        if not pending.is_empty() {
+            state.entries.push(UndoEntry { world: entry.world, kind: entry.kind, blocks: pending })
+        }
+        if state.active {
+            send_undo_blocks(ctx, Connection { raw: lp.connection }, latest_positions(state, lp.world))
+        }
+        self.by_player.insert(k, state)
+
+        if restored > 0 {
+            if let ok(snd) = ctx.id_resolve(REGISTRY_SOUND_EVENT, String("minecraft:item.chorus_fruit.teleport")) {
+                if let err(e) = ctx.live_sound(world, snd, SOUND_CATEGORY_PLAYER, Vec3 { x: lp.x, y: lp.y, z: lp.z }, 1.0f32, 1.0f32, none) {
+                    if let err(_) = ctx.log(LOG_LEVEL_WARN, "live_sound failed: {e}") {}
+                }
+            }
+        }
+        return restored
+    }
+}
+
+fn latest_positions(state: PlayerUndo, world: u64) -> List<BlockPos> {
+    var positions = List<BlockPos>()
+    if state.entries.is_empty() { return positions }
+    let top = state.entries.len() - 1
+    if state.entries[top].world == world {
+        for b in state.entries[top].blocks {
+            positions.push(BlockPos { x: b.x, y: b.y, z: b.z })
+        }
+    }
+    return positions
+}
+
+/// State-only snapshots cannot preserve the contents or owner of a block entity.
+pub fn can_modify(ctx: LiveCtx, world: World, player: Player, x: i32, y: i32, z: i32) -> bool {
+    let ok(true) = ctx.live_may_build(player, x, y, z) else return false
+    // 1 means a guard exists elsewhere in this world, 2 means this position.
+    let ok(guard) = ctx.live_guarded(world, x, y, z) else return false
+    if guard >= 2 { return false }
+    let err(e) = ctx.live_block_entity_read(world, x, y, z) else return false
+    return e.code == STATUS_NOT_FOUND
+}
+
+pub fn occupied(ctx: LiveCtx, world: World, x: i32, y: i32, z: i32) -> bool {
+    let box = Aabb {
+        min_x: f64(x), min_y: f64(y), min_z: f64(z),
+        max_x: f64(x + 1), max_y: f64(y + 1), max_z: f64(z + 1),
+    }
+    let ok(entities) = ctx.live_entities(world, box, LIVE_ENTITIES_PLAYERS | LIVE_ENTITIES_LIVING) else return true
+    for entity in entities {
+        if (entity.flags & (65536u32 | 256u32)) == 0 { return true }
+    }
+    return false
+}
+
+fn within_range(blocks: List<UndoBlock>, pos: BlockPos) -> bool {
+    for b in blocks {
+        let dx = f64(b.x - pos.x)
+        let dy = f64(b.y - pos.y)
+        let dz = f64(b.z - pos.z)
+        if dx * dx + dy * dy + dz * dz < 9.0 {
+            return true
+        }
+    }
+    return false
+}
+
+/// Encodes packed BlockPos longs back-to-back with NO length prefix (matching PacketUndoBlocks).
+pub fn encode_pos_set(positions: List<BlockPos>) -> List<u8> {
+    var w = WireWriter.new()
+    for p in positions {
+        w.block_pos(p)
+    }
+    return w.buf
+}
+
+pub fn send_undo_blocks(ctx: LiveCtx, conn: Connection, positions: List<BlockPos>) {
+    let payload = encode_pos_set(positions)
+    if let err(e) = ctx.custom_payload_send(conn, String(CHANNEL_UNDO_BLOCKS), payload) {
+        if let err(_) = ctx.log(LOG_LEVEL_WARN, "custom_payload_send failed: {e}") {}
+    }
+}

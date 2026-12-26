@@ -1,0 +1,8 @@
+[package]
+name = "mezz_config"
+version = "0.7.6"
+allow_unsafe_modules = ["calcite.abi"]
+
+[dependencies]
+calcite = { path = "../../calcite-src/plugins/sdk" }
+common = { path = "../common" }

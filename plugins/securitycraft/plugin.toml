@@ -1,0 +1,19 @@
+id = "securitycraft"
+name = "SecurityCraft"
+version = "1.10.2"
+api_version = "1.26"
+capabilities = [
+    "events",
+    "commands",
+    "world_write",
+    "persistence",
+    "virtual",
+    "registries",
+    "modded_clients",
+    "protect_mining",
+    "live",
+]
+
+[dependencies]
+gravestone = "*"
+constructionstick = "*"

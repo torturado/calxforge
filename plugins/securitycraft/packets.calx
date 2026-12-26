@@ -1,0 +1,159 @@
+/// Wire codecs for SecurityCraft v1.10.2.1-beta1 (MC 26.4.1 / NeoForge) Play custom payloads.
+/// Verified against the mod JAR with `javap -c -p`.
+module packets
+
+import calcite.{BlockPos, LiveCtx}
+import calcite.kit.{to_bytes}
+import std.bytes.{u32_le}
+import std.nbt.{Tag}
+import common.{WireReader, WireWriter}
+
+// Play custom payload channels
+pub const CH_ADVANCED_OPEN: str = "neoforge:advanced_open_screen"
+pub const CH_GHOST_SLOT: str = "securitycraft:set_ghost_slot"
+pub const CH_OPEN_SCREEN: str = "securitycraft:open_screen"
+pub const CH_SET_PASSCODE: str = "securitycraft:set_passcode"
+pub const CH_CHECK_PASSCODE: str = "securitycraft:check_passcode"
+pub const CH_SET_LIST_MODULE_DATA: str = "securitycraft:set_list_module_data"
+pub const CH_TOGGLE_OPTION: str = "securitycraft:toggle_option"
+pub const CH_SYNC_BLOCK_REINFORCER: str = "securitycraft:sync_block_reinforcer"
+
+// OpenScreen$DataType enum ordinals (exact order from SecurityCraft 1.10.2.1-beta1)
+pub const SCREEN_ALARM: i32 = 0
+pub const SCREEN_CHANGE_PASSCODE: i32 = 1
+pub const SCREEN_CHANGE_PASSCODE_FOR_ENTITY: i32 = 2
+pub const SCREEN_CHECK_PASSCODE: i32 = 3
+pub const SCREEN_CHECK_PASSCODE_FOR_BRIEFCASE: i32 = 4
+pub const SCREEN_CHECK_PASSCODE_FOR_ENTITY: i32 = 5
+pub const SCREEN_RIFT_STABILIZER: i32 = 6
+pub const SCREEN_SENTRY_REMOTE_ACCESS_TOOL: i32 = 7
+pub const SCREEN_SECURE_REDSTONE_INTERFACE: i32 = 8
+pub const SCREEN_SET_PASSCODE: i32 = 9
+pub const SCREEN_SET_PASSCODE_FOR_BRIEFCASE: i32 = 10
+pub const SCREEN_SET_PASSCODE_FOR_ENTITY: i32 = 11
+pub const SCREEN_SONIC_SECURITY_SYSTEM: i32 = 12
+pub const SCREEN_USERNAME_LOGGER: i32 = 13
+
+/// Encodes S2C `securitycraft:open_screen` for a block-based screen (`DataType.needsPosition == true`).
+/// Wire layout: VarInt(dataType.ordinal) + BlockPos(packed i64 BE).
+pub fn encode_open_screen_pos(data_type: i32, pos: BlockPos) -> List<u8> {
+    var w = WireWriter.new()
+    w.varint(data_type)
+    w.block_pos(pos)
+    return w.buf
+}
+
+/// Decoded C2S `securitycraft:set_passcode` or `securitycraft:check_passcode`.
+/// Wire layout: Bool(hasPos) + (BlockPos if hasPos else VarInt entityId) + String(passcode).
+pub struct PasscodePacket {
+    pub pos: BlockPos?
+    pub entity_id: i32
+    pub passcode: String
+}
+
+pub fn decode_passcode_packet(data: List<u8>) -> PasscodePacket? {
+    var r = WireReader.new(data.copy())
+    let has_pos = r.bool() else return none
+    var pos: BlockPos? = none
+    var entity_id: i32 = 0
+    if has_pos {
+        let p = r.block_pos() else return none
+        pos = some(p)
+    } else {
+        let eid = r.varint() else return none
+        entity_id = eid
+    }
+    let passcode = r.string() else return none
+    if r.remaining() != 0 or passcode.len() != 128 { return none }
+    for ch in passcode.to_bytes() {
+        if not ((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)) { return none }
+    }
+    return some(PasscodePacket { pos: pos, entity_id: entity_id, passcode: passcode })
+}
+
+/// Decoded C2S `securitycraft:set_list_module_data`.
+/// Wire layout (ListModuleData.STREAM_CODEC):
+///   List<String>(players, max 50) + List<String>(teams) + Bool(affectEveryone)
+pub struct ListModulePacket {
+    pub players: List<String>
+    pub teams: List<String>
+    pub affect_everyone: bool
+}
+
+pub fn decode_list_module_data(data: List<u8>) -> ListModulePacket? {
+    var r = WireReader.new(data.copy())
+    let pcount = r.varint() else return none
+    if pcount < 0 or pcount > 50 { return none }
+    var players = List<String>()
+    for _ in 0..pcount {
+        let s = r.string() else return none
+        players.push(s.copy())
+    }
+    let tcount = r.varint() else return none
+    if tcount < 0 or tcount > 256 { return none }
+    var teams = List<String>()
+    for _ in 0..tcount {
+        let s = r.string() else return none
+        teams.push(s)
+    }
+    let affect = r.bool() else return none
+    if r.remaining() != 0 { return none }
+    return some(ListModulePacket { players: players, teams: teams, affect_everyone: affect })
+}
+
+/// Decoded C2S `securitycraft:toggle_option`.
+/// Wire layout: Bool(hasPos) + (BlockPos if hasPos else VarInt entityId) + VarInt(optionId).
+pub struct ToggleOptionPacket {
+    pub pos: BlockPos?
+    pub entity_id: i32
+    pub option_id: i32
+}
+
+pub fn decode_toggle_option(data: List<u8>) -> ToggleOptionPacket? {
+    var r = WireReader.new(data.copy())
+    let has_pos = r.bool() else return none
+    var pos: BlockPos? = none
+    var entity_id: i32 = 0
+    if has_pos {
+        let p = r.block_pos() else return none
+        pos = some(p)
+    } else {
+        let eid = r.varint() else return none
+        entity_id = eid
+    }
+    let option_id = r.varint() else return none
+    if r.remaining() != 0 or option_id < 0 { return none }
+    return some(ToggleOptionPacket { pos: pos, entity_id: entity_id, option_id: option_id })
+}
+
+/// Decoded C2S `securitycraft:sync_block_reinforcer`.
+/// Wire layout: Bool(isReinforcing).
+pub fn decode_sync_reinforcer(data: List<u8>) -> bool? {
+    var r = WireReader.new(data.copy())
+    if data.len() != 1 { return none }
+    return r.bool()
+}
+
+/// NeoForge AdvancedOpenScreenPayload uses an unnamed NBT component and a length-prefixed
+/// buffer. SecurityCraft reads a BlockPos for the scanner and isLvl1 for the reinforcer.
+pub fn advanced_screen(window: i32, menu: u32, title: String, extra: List<u8>) -> List<u8> {
+    var w = WireWriter.new()
+    w.varint(window)
+    w.varint(i32.wrap(menu))
+    w.buf.extend(to_bytes(Tag.String(title.copy())))
+    w.byte_array(extra)
+    return w.buf
+}
+
+/// SetGhostSlot is a VarInt and ItemStack.STREAM_CODEC. The host resolves component
+/// types with the active registries and prefixes its live stack with the consumed length.
+pub fn ghost_slot(c: LiveCtx, body: List<u8>) -> (u32, List<u8>)? {
+    var r = WireReader.new(body.copy())
+    let index = r.varint() else return none
+    if index < 0 or index >= 10 { return none }
+    let remaining = r.remaining()
+    let raw = r.bytes(remaining) else return none
+    let ok(decoded) = c.live_stack_decode(raw) else return none
+    if decoded.len() < 12 or usize(u32_le(decoded, 0)) != raw.len() { return none }
+    return some((u32.wrap(index), decoded[4..].copy()))
+}

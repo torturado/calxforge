@@ -1,0 +1,1358 @@
+/// GraveStone Mod 1.0.43+26.4.1 server plugin for Calcite 26.4.1 (NeoForge 26.4.1 clients).
+///
+/// Calcite removes eligible items before player_death. Keep the event stacks as the source
+/// of truth and use the preceding live snapshot only to recover their original slot numbers.
+module plugin
+
+import calcite.{
+    AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BLOCK_UPDATE_SUPPRESS_DROPS,
+    BlockPos, CALL_KIND_EVENT, CALL_KIND_LIVE, CALL_KIND_TASK, DATA_OWNER_GLOBAL, EVENT_BLOCK_BREAK,
+    EVENT_PLAYER_DEATH, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_RESPAWN,
+    EVENT_PLAYER_USE_ITEM, GAME_MODE_SPECTATOR, GlobalCtx, HAND_MAIN,
+    HEIGHTMAP_MOTION_BLOCKING, LIFETIME_SAVED, LIVE_CALL_CHUNK_LOAD,
+    LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_START, LIVE_CALL_TICK_END,
+    LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, LiveCtx, PRIORITY_LATE,
+    PROTOCOL_STATE_PLAY, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx,
+    STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, TASK_OWNER_PLAYER, Uuid, Vec3, World,
+}
+import calcite.abi
+import calcite.kit.{from_bytes, one_tag, to_bytes}
+import common.{register_definitions}
+import gen.tables.{DEFINITIONS}
+import std.bytes.{put_u32_le, u32_le, u64_le}
+import std.nbt.{Tag}
+
+const CHANNEL_OPEN_OBITUARY: str = "gravestone:open_obituary"
+const GRAVE_BLOCK_ID: str = "gravestone:gravestone"
+const OBITUARY_ITEM_ID: str = "gravestone:obituary"
+const PLAYER_SLOT_COUNT: u32 = 41
+const OP_LEVEL_MODERATOR: i32 = 2
+
+// --- Plugin entry points -------------------------------------------------------------------------
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    var bytes = List<u8>()
+    bytes.reserve(DEFINITIONS.len())
+    for b in DEFINITIONS { bytes.push(b) }
+    if let err(e) = register_definitions(ctx, bytes) {
+        return e.code
+    }
+    if let err(e) = ctx.channel_register(String(CHANNEL_OPEN_OBITUARY), 1u32 << PROTOCOL_STATE_PLAY) {
+        return e.code
+    }
+    for ev in [
+        EVENT_PLAYER_DEATH,
+        EVENT_PLAYER_RESPAWN,
+        EVENT_BLOCK_BREAK,
+        EVENT_PLAYER_INTERACT_BLOCK,
+        EVENT_PLAYER_USE_ITEM,
+    ] {
+        if let err(e) = ctx.event_subscribe(ev, PRIORITY_LATE) {
+            if let err(_) = ctx.log(LOG_LEVEL_ERROR, "gravestone: event_subscribe {ev} failed: {e}") {}
+            return e.code
+        }
+    }
+    if let err(_) = ctx.log(LOG_LEVEL_INFO, "gravestone: loaded (events + live BE sync + obituary channel)") {}
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create_instance)
+}
+
+fn create_instance() -> dyn abi.LiveInstance {
+    return GravePlugin {}
+}
+
+// --- Data types ----------------------------------------------------------------------------------
+
+struct SavedItem {
+    /// Original player inventory slot: 0..35 main/hotbar, 36..39 armor (feet..head), 40 offhand, -1 unknown.
+    slot: i32
+    /// Full ItemStack NBT compound ({id, count, components?}).
+    stack: Tag
+}
+
+struct GraveRecord {
+    death_id: Uuid
+    owner_uuid: Uuid
+    owner_name: String
+    world: String
+    x: i32
+    y: i32
+    z: i32
+    pos_x: f64
+    pos_y: f64
+    pos_z: f64
+    timestamp: i64
+    xp: i32
+    items: List<SavedItem>
+    recovered: bool
+}
+
+struct SlotSnap {
+    slot: u32
+    item_id: u32
+    count: i32
+    components: List<u8>
+}
+
+struct PendingBeWrite {
+    world: String
+    pos: BlockPos
+    nbt: List<u8>
+}
+
+struct WorldBounds {
+    min_y: i32
+    max_y: i32
+}
+
+struct PlayerMeta {
+    latest_death_id: String = ""
+    pending_obituary_id: String = ""
+    active_graves: List<String> = []
+}
+
+struct GravePlugin {
+    /// Last-known 41-slot inventory snapshots for alive online players (keyed by player handle).
+    inv_snapshots: Map<u64, List<SlotSnap>> = Map<u64, List<SlotSnap>>()
+    /// Pending GraveStoneTileEntity NBT writes queued from EVENT_PLAYER_DEATH, flushed on LIVE_CALL_TICK_END.
+    pending_be_writes: List<PendingBeWrite> = []
+    /// Player UUID strings queued for obituary delivery after respawn/join once alive.
+    pending_obituary_players: List<String> = []
+    /// Cached world height bounds (min_y, max_y inclusive), keyed by dimension ID.
+    world_bounds: Map<String, WorldBounds> = Map<String, WorldBounds>()
+    /// Cached runtime item ID of gravestone:obituary.
+    obituary_item_id: u32 = 0
+}
+
+// --- LiveInstance dispatch -----------------------------------------------------------------------
+
+impl abi.LiveInstance for GravePlugin {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        if kind == CALL_KIND_LIVE {
+            let lc = LiveCtx { token: ctx }
+            if let err(e) = self.on_live(lc, u32.wrap(target), input) {
+                if let err(_) = lc.log(LOG_LEVEL_ERROR, "gravestone live call {target} failed: {e}") {}
+                if target == u64(LIVE_CALL_START) { return e.code }
+            }
+            return 0
+        }
+        if kind == CALL_KIND_TASK {
+            let rc = RegionCtx { token: ctx }
+            if let err(e) = recover_grave(rc, input) {
+                // A failed call discards all staged slot, entity, block and saved-data changes.
+                return e.code
+            }
+            return 0
+        }
+        if kind == CALL_KIND_EVENT {
+            let rc = RegionCtx { token: ctx }
+            let event_id = u32.wrap(target & 0xFFFFFFFFu64)
+            if let err(e) = self.on_event(rc, event_id, input) {
+                if let err(_) = rc.log(LOG_LEVEL_ERROR, "gravestone event {event_id} failed: {e}") {}
+                if event_id == EVENT_PLAYER_DEATH { return e.code }
+            }
+            return 0
+        }
+        return 0
+    }
+}
+
+// --- Live lifecycle handlers ---------------------------------------------------------------------
+
+impl GravePlugin {
+    fn on_live(mut self, ctx: LiveCtx, what: u32, input: List<u8>) ! AbiError {
+        if what == LIVE_CALL_START {
+            self.inv_snapshots.clear()
+            self.pending_be_writes.clear()
+            self.pending_obituary_players.clear()
+            _ = try ctx.data_folder_make(String("graves"))
+            self.refresh_worlds(ctx)
+            if let ok(entry) = ctx.id_resolve(REGISTRY_ITEM, String(OBITUARY_ITEM_ID)) {
+                self.obituary_item_id = u32.wrap(entry.raw & 0x7FFFFFFFu64)
+            }
+            return
+        }
+        if what == LIVE_CALL_PLAYER_JOIN {
+            if input.len() >= 8 {
+                let player = Player { raw: u64_le(input, 0) }
+                self.snapshot_player_live(ctx, player)
+                if let ok(uuid) = ctx.player_uuid(player) {
+                    self.try_deliver_pending_obituary_live(ctx, player, uuid_to_string(uuid))
+                }
+            }
+            return
+        }
+        if what == LIVE_CALL_PLAYER_LEAVE {
+            if input.len() >= 8 {
+                let raw = u64_le(input, 0)
+                _ = self.inv_snapshots.remove(raw)
+            }
+            return
+        }
+        if what == LIVE_CALL_CHUNK_LOAD {
+            self.on_chunk_load_live(ctx, input)
+            return
+        }
+        if what == LIVE_CALL_TICK_END {
+            self.flush_pending_be_writes(ctx)
+            self.flush_pending_obituaries(ctx)
+            self.snapshot_all_online_players(ctx)
+            return
+        }
+    }
+
+    fn refresh_worlds(mut self, ctx: LiveCtx) {
+        let ok(raw) = ctx.live_worlds() else return
+        var i = 0usize
+        while i + 8 <= raw.len() {
+            let w = World { raw: u64_le(raw, i) }
+            i += 8
+            let ok(name) = ctx.world_name(w) else continue
+            let ok(info) = ctx.live_world(w) else continue
+            if info.height > 0 {
+                self.world_bounds.insert(name, WorldBounds {
+                    min_y: info.min_y,
+                    max_y: info.min_y + info.height - 1,
+                })
+            }
+        }
+    }
+
+    fn flush_pending_be_writes(mut self, ctx: LiveCtx) {
+        if self.pending_be_writes.is_empty() { return }
+        let items = self.pending_be_writes.copy()
+        self.pending_be_writes.clear()
+        for pending in items {
+            let ok(world) = ctx.world_by_name(pending.world.copy()) else continue
+            let ok(state) = ctx.live_block_get(world, pending.pos.x, pending.pos.y, pending.pos.z) else continue
+            let ok(name) = ctx.block_state_name(state) else continue
+            if block_base_name(name) != GRAVE_BLOCK_ID { continue }
+            if let err(e) = ctx.live_block_entity_write(
+                world,
+                pending.pos.x,
+                pending.pos.y,
+                pending.pos.z,
+                pending.nbt,
+                pending.nbt,
+                true,
+            ) {
+                if let err(_) = ctx.log(LOG_LEVEL_WARN, "gravestone: BE sync at {pending.world} ({pending.pos.x},{pending.pos.y},{pending.pos.z}) failed: {e}") {}
+            }
+        }
+    }
+
+    fn flush_pending_obituaries(mut self, ctx: LiveCtx) {
+        if self.pending_obituary_players.is_empty() { return }
+        let pending = self.pending_obituary_players.copy()
+        self.pending_obituary_players.clear()
+        var still_waiting = List<String>()
+        for uuid_str in pending {
+            let uuid = uuid_from_string(uuid_str.copy()) else continue
+            let ok(player) = ctx.player_by_uuid(uuid) else {
+                // Player disconnected before respawning; keep in persistent storage for join.
+                continue
+            }
+            let ok(lp) = ctx.live_player(player) else continue
+            if (lp.flags & 512u32) != 0 {
+                // Still dead (waiting on respawn screen); retry next tick.
+                still_waiting.push(uuid_str.copy())
+                continue
+            }
+            self.try_deliver_pending_obituary_live(ctx, player, uuid_str)
+        }
+        for u in still_waiting {
+            if not self.pending_obituary_players.contains(u.copy()) {
+                self.pending_obituary_players.push(u.copy())
+            }
+        }
+    }
+
+    fn try_deliver_pending_obituary_live(mut self, ctx: LiveCtx, player: Player, uuid_str: String) {
+        let ok(lp) = ctx.live_player(player) else return
+        if (lp.flags & 512u32) != 0 { return }
+        var meta = load_player_meta_live(ctx, uuid_str.copy())
+        if meta.pending_obituary_id.is_empty() { return }
+        let death_id_str = meta.pending_obituary_id.copy()
+        let grave = load_death(ctx.token, death_id_str) else return
+        if self.obituary_item_id == 0 {
+            if let ok(entry) = ctx.id_resolve(REGISTRY_ITEM, String(OBITUARY_ITEM_ID)) {
+                self.obituary_item_id = u32.wrap(entry.raw & 0x7FFFFFFFu64)
+            }
+        }
+        if self.obituary_item_id == 0 { return }
+        let live_stack = build_obituary_live_stack(self.obituary_item_id, grave)
+        if let err(e) = ctx.live_player_give(player, live_stack, true) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "gravestone: failed to give obituary to {grave.owner_name}: {e}") {}
+            return
+        }
+        meta.pending_obituary_id = String()
+        save_player_meta_live(ctx, uuid_str, meta)
+    }
+
+    fn snapshot_all_online_players(mut self, ctx: LiveCtx) {
+        let ok(players) = ctx.server_players() else return
+        for info in players {
+            self.snapshot_player_live(ctx, Player { raw: info.player })
+        }
+    }
+
+    fn snapshot_player_live(mut self, ctx: LiveCtx, player: Player) {
+        let ok(lp) = ctx.live_player(player) else return
+        // Do not overwrite pre-death snapshot once the player is dead.
+        if (lp.flags & 512u32) != 0 { return }
+        let ok(raw) = ctx.live_player_stacks(player) else return
+        let snaps = parse_live_player_stacks(raw)
+        self.inv_snapshots.insert(player.raw, snaps)
+    }
+
+    fn on_chunk_load_live(mut self, ctx: LiveCtx, input: List<u8>) {
+        if input.len() < 16 { return }
+        let world = World { raw: u64_le(input, 0) }
+        let ok(world_name) = ctx.world_name(world) else return
+        // Ensure world height bounds are known for newly loaded worlds.
+        if not self.world_bounds.contains(world_name.copy()) {
+            if let ok(info) = ctx.live_world(world) {
+                if info.height > 0 {
+                    self.world_bounds.insert(world_name.copy(), WorldBounds {
+                        min_y: info.min_y,
+                        max_y: info.min_y + info.height - 1,
+                    })
+                }
+            }
+        }
+        var i = 16usize
+        while i + 16 <= input.len() {
+            let x = i32.wrap(u32_le(input, i))
+            let y = i32.wrap(u32_le(input, i + 4))
+            let z = i32.wrap(u32_le(input, i + 8))
+            i += 16
+            let pos = BlockPos { x: x, y: y, z: z }
+            if let ok(some(grave)) = load_grave(ctx.token, world_name.copy(), pos) {
+                let be_nbt = to_bytes(grave.to_block_entity_nbt())
+                if let err(_) = ctx.live_block_entity_write(world, x, y, z, be_nbt.copy(), be_nbt, true) {}
+            }
+        }
+    }
+}
+
+// --- Event handlers (RegionCtx) ------------------------------------------------------------------
+
+impl GravePlugin {
+    fn on_event(mut self, ctx: RegionCtx, event_id: u32, input: List<u8>) ! AbiError {
+        let Tag.Compound(fields) = try from_bytes(input) else return
+        if event_id == EVENT_PLAYER_DEATH {
+            try self.on_player_death(ctx, fields)
+        } else if event_id == EVENT_PLAYER_RESPAWN {
+            try self.on_player_respawn(ctx, fields)
+        } else if event_id == EVENT_BLOCK_BREAK {
+            try on_grave_action(ctx, fields, true)
+        } else if event_id == EVENT_PLAYER_INTERACT_BLOCK {
+            try on_grave_action(ctx, fields, false)
+        } else if event_id == EVENT_PLAYER_USE_ITEM {
+            try on_use_item(ctx, fields)
+        }
+    }
+
+    fn on_player_death(mut self, ctx: RegionCtx, fields: LinkedMap<String, Tag>) ! AbiError {
+        let Tag.Long(p_raw) = fields.find("player") else return
+        let player = Player { raw: u64.wrap(p_raw) }
+
+        // Respect spectator mode.
+        if (try ctx.player_game_mode(player)) == GAME_MODE_SPECTATOR {
+            return
+        }
+
+        let loc = try ctx.player_location(player)
+        let world = World { raw: loc.world }
+        let world_name = try ctx.world_name(world)
+
+        // Respect keepInventory game rule (MC 26.x snake_case + legacy fallback).
+        if is_keep_inventory_on(ctx, world) {
+            return
+        }
+
+        // Extract authoritative death drops (already filtered for Curse of Vanishing & keepInventory).
+        let Tag.List(drops) = fields.find("drops") else return
+        if drops.is_empty() {
+            return
+        }
+
+        let xp = if let Tag.Int(v) = fields.find("xp") { v } else { 0 }
+
+        // Death block coordinates from event field or player location.
+        var death_x = i32.saturate(loc.x.floor())
+        var death_y = i32.saturate(loc.y.floor())
+        var death_z = i32.saturate(loc.z.floor())
+        if let Tag.IntArray(pos_arr) = fields.find("pos") {
+            if pos_arr.len() >= 3 {
+                death_x = pos_arr[0]
+                death_y = pos_arr[1]
+                death_z = pos_arr[2]
+            }
+        }
+
+        // Reconcile drops against our pre-death 41-slot snapshot to preserve exact slot indices.
+        let snaps = if let found = self.inv_snapshots.find(player.raw) {
+            found.copy()
+        } else {
+            List<SlotSnap>()
+        }
+        let saved_items = match_drops_to_slots(ctx, drops, snaps)
+        _ = self.inv_snapshots.remove(player.raw)
+
+        // Find a safe, valid block position at or near the death coordinates.
+        let bounds = self.bounds_for_world(world_name.copy())
+        let grave_pos = find_grave_pos(ctx, world, death_x, death_y, death_z, bounds) else {
+            send_chat_region(ctx, player, "<gold>[GraveStone] <gray>No safe grave position. Items dropped at the death location.", false)
+            return
+        }
+        let current = try ctx.block_state_name(try ctx.block_get(world, grave_pos))
+        let waterlogged = block_base_name(current) == "minecraft:water"
+        let facing = facing_opposite_yaw(loc.yaw)
+        let wl_str = if waterlogged { "true" } else { "false" }
+        let grave_state_str = "{GRAVE_BLOCK_ID}[facing={facing},waterlogged={wl_str}]"
+        let grave_state = try ctx.block_state_resolve(grave_state_str)
+
+        let owner_uuid = try ctx.player_uuid(player)
+        let owner_name = try ctx.player_name(player)
+        let timestamp = try ctx.server_now_millis()
+        let death_id = make_uuid_v4(try ctx.random_u64(), try ctx.random_u64())
+
+        let grave = GraveRecord {
+            death_id: death_id,
+            owner_uuid: owner_uuid,
+            owner_name: owner_name.copy(),
+            world: world_name.copy(),
+            x: grave_pos.x,
+            y: grave_pos.y,
+            z: grave_pos.z,
+            pos_x: loc.x,
+            pos_y: loc.y,
+            pos_z: loc.z,
+            timestamp: timestamp,
+            xp: xp,
+            items: saved_items,
+            recovered: false,
+        }
+
+        let grave_bytes = to_bytes(grave.to_nbt())
+        let g_key = grave_storage_key(world_name.copy(), grave_pos.x, grave_pos.y, grave_pos.z)
+        let d_id_str = uuid_to_string(death_id)
+        let d_key = death_storage_key(d_id_str.copy())
+        let u_str = uuid_to_string(owner_uuid)
+
+        // Save the active record before touching the world or intercepting vanilla drops.
+        // Calcite journals history and player metadata together with the world save.
+        let path = grave_file(world_name.copy(), grave_pos)
+        if let err(e) = ctx.data_folder_write(path.copy(), grave_bytes) {
+            if let err(_) = ctx.log(LOG_LEVEL_ERROR, "gravestone: failed to save {path}: {e}") {}
+            send_chat_region(ctx, player, "<red>[GraveStone] Could not save your grave. Items dropped at the death location.", false)
+            return
+        }
+        if let err(e) = place_grave(ctx, world, grave_pos, grave_state) {
+            try ctx.data_folder_remove(path)
+            fail e
+        }
+        // The journal also restores the grave if a crash rolls the world and player back
+        // after the active file was removed. Index the same record for obituary lookups.
+        var index = LinkedMap<String, Tag>()
+        index.insert(String("grave_key"), Tag.String(g_key.copy()))
+        if let err(e) = ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, g_key.copy(), grave_bytes) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "gravestone: journal unavailable for {d_id_str}: {e}") {}
+        } else if let err(e) = ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, d_key, to_bytes(Tag.Compound(index))) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "gravestone: obituary history unavailable for {d_id_str}: {e}") {}
+        } else {
+            var meta = load_player_meta_region(ctx, u_str.copy())
+            meta.latest_death_id = d_id_str.copy()
+            meta.pending_obituary_id = d_id_str.copy()
+            if not meta.active_graves.contains(g_key.copy()) { meta.active_graves.push(g_key) }
+            save_player_meta_region(ctx, u_str, meta)
+        }
+
+        // Queue GraveStoneTileEntity NBT sync for LIVE_CALL_TICK_END (same tick, right after block_set commits).
+        let be_nbt = to_bytes(grave.to_block_entity_nbt())
+        self.pending_be_writes.push(PendingBeWrite {
+            world: world_name.copy(),
+            pos: grave_pos,
+            nbt: be_nbt,
+        })
+
+        let item_count = grave.items.len()
+        let unit = if item_count == 1 { "stack" } else { "stacks" }
+        send_chat_region(
+            ctx,
+            player,
+            "<gold>[GraveStone] <gray>Your grave was placed at <yellow>{grave_pos.x}, {grave_pos.y}, {grave_pos.z} <gray>in <aqua>{world_name} <gray>({item_count} {unit} saved).",
+            false,
+        )
+        if let err(_) = ctx.log(LOG_LEVEL_INFO, "gravestone: placed grave for {owner_name} at {world_name} ({grave_pos.x},{grave_pos.y},{grave_pos.z}) with {item_count} stacks (death {d_id_str})") {}
+    }
+
+    fn on_player_respawn(mut self, ctx: RegionCtx, fields: LinkedMap<String, Tag>) ! AbiError {
+        let Tag.Long(p_raw) = fields.find("player") else return
+        let player = Player { raw: u64.wrap(p_raw) }
+        let uuid_str = uuid_to_string(try ctx.player_uuid(player))
+        let meta = load_player_meta_region(ctx, uuid_str.copy())
+        if not meta.pending_obituary_id.is_empty() {
+            if not self.pending_obituary_players.contains(uuid_str.copy()) {
+                self.pending_obituary_players.push(uuid_str)
+            }
+        }
+    }
+
+    fn bounds_for_world(self, world_name: String) -> WorldBounds {
+        if let b = self.world_bounds.get(world_name.copy()) {
+            return b
+        }
+        if world_name == "minecraft:overworld" {
+            return WorldBounds { min_y: -64, max_y: 319 }
+        }
+        return WorldBounds { min_y: 0, max_y: 255 }
+    }
+}
+
+fn place_grave(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) ! AbiError {
+    let below = BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }
+    let base = block_base_name(try ctx.block_state_name(try ctx.block_get(world, below)))
+    let flags = BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS
+    if base == "minecraft:air" or base == "minecraft:cave_air" or base == "minecraft:lava" {
+        try ctx.block_set(world, below, try ctx.block_state_resolve(String("minecraft:dirt")), flags)
+    }
+    try ctx.block_set(world, pos, state, flags)
+    try ctx.event_set_field(String("drops"), to_bytes(Tag.List([])))
+}
+
+fn on_grave_action(ctx: RegionCtx, fields: LinkedMap<String, Tag>, breaking: bool) ! AbiError {
+    if try ctx.event_cancelled() { return }
+    let Tag.Long(raw) = fields.find("player") else return
+    let player = Player { raw: u64.wrap(raw) }
+    let Tag.IntArray(at) = fields.find("pos") else return
+    if at.len() != 3 { return }
+    let pos = BlockPos { x: at[0], y: at[1], z: at[2] }
+    let world = World { raw: (try ctx.player_location(player)).world }
+    let state = if let Tag.Int(s) = fields.find("state") { u32.wrap(s) } else { try ctx.block_get(world, pos) }
+    if block_base_name(try ctx.block_state_name(state)) != GRAVE_BLOCK_ID {
+        if not breaking {
+            if let item = fields.find("item") {
+                if is_obituary_stack(item) {
+                    try ctx.event_cancel(true)
+                    try handle_obituary_use(ctx, player, item)
+                }
+            }
+        }
+        return
+    }
+    let name = try ctx.world_name(world)
+    let record = match load_grave(ctx.token, name.copy(), pos) {
+        ok(found) => found,
+        err(e) => {
+            try ctx.event_cancel(true)
+            send_chat_region(ctx, player, "<red>[GraveStone] Could not read this grave. Try again later.", false)
+            fail e
+        },
+    }
+    // A decorative grave has no record and can be broken normally.
+    let grave = record else return
+    try ctx.event_cancel(true)
+    if let Tag.Int(hand) = fields.find("hand") {
+        if u32.wrap(hand) != HAND_MAIN { return }
+    }
+    if (try ctx.player_game_mode(player)) == GAME_MODE_SPECTATOR { return }
+    if not can_recover_grave(ctx, try ctx.player_uuid(player), grave.owner_uuid) {
+        send_chat_region(ctx, player, "<gold>[GraveStone] <gray>Only {grave.owner_name} or an operator can recover this grave.", true)
+        return
+    }
+
+    // Commit the cancellation first. Even a failed recovery must leave the grave intact.
+    var request = LinkedMap<String, Tag>()
+    request.insert(String("player"), Tag.Long(raw))
+    request.insert(String("world"), Tag.Long(i64.wrap(world.raw)))
+    request.insert(String("pos"), Tag.IntArray(at.copy()))
+    request.insert(String("death"), Tag.String(uuid_to_string(grave.death_id)))
+    if let err(e) = ctx.task_schedule(TASK_OWNER_PLAYER, player.raw, 1, 0, 1, to_bytes(Tag.Compound(request))) {
+        send_chat_region(ctx, player, "<red>[GraveStone] Could not recover this grave. Try again later.", false)
+        fail e
+    }
+}
+
+fn recover_grave(ctx: RegionCtx, input: List<u8>) ! AbiError {
+    let Tag.Compound(request) = try one_tag(input) else return
+    let Tag.Long(raw) = request.find("player") else return
+    let Tag.Long(dim) = request.find("world") else return
+    let Tag.IntArray(at) = request.find("pos") else return
+    let Tag.String(id) = request.find("death") else return
+    let player = Player { raw: u64.wrap(raw) }
+    let loc = try ctx.player_location(player)
+    if loc.world != u64.wrap(dim) or at.len() != 3 { return }
+    if (try ctx.player_game_mode(player)) == GAME_MODE_SPECTATOR { return }
+    if (try ctx.entity_snapshot(try ctx.player_entity(player))).health <= 0.0f32 { return }
+    let pos = BlockPos { x: at[0], y: at[1], z: at[2] }
+    let world = World { raw: loc.world }
+    let name = try ctx.world_name(world)
+    let state = try ctx.block_state_name(try ctx.block_get(world, pos))
+    if block_base_name(state) != GRAVE_BLOCK_ID { return }
+    let grave = (try load_grave(ctx.token, name, pos)) else return
+    if uuid_to_string(grave.death_id) != id or not can_recover_grave(ctx, try ctx.player_uuid(player), grave.owner_uuid) { return }
+
+    let overflow = try restore_items_to_player(ctx, player, world, grave)
+    let replacement = if state.contains("waterlogged=true") { "minecraft:water[level=0]" } else { "minecraft:air" }
+    try ctx.block_set(world, pos, try ctx.block_state_resolve(String(replacement)),
+        BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_SUPPRESS_DROPS)
+    try mark_grave_recovered_region(ctx, grave)
+    let unit = if grave.items.len() == 1 { "stack" } else { "stacks" }
+    let extra = if overflow > 0 { " Dropped {overflow} at the grave." } else { String() }
+    send_chat_region(ctx, player, "<gold>[GraveStone] <green>Recovered {grave.items.len()} {unit} from {grave.owner_name}'s grave.{extra}", false)
+}
+
+fn on_use_item(ctx: RegionCtx, fields: LinkedMap<String, Tag>) ! AbiError {
+    if try ctx.event_cancelled() { return }
+    let Tag.Long(p_raw) = fields.find("player") else return
+    let player = Player { raw: u64.wrap(p_raw) }
+    let item_tag = fields.find("item") else return
+    if not is_obituary_stack(item_tag) {
+        return
+    }
+    try handle_obituary_use(ctx, player, item_tag)
+    if let err(_) = ctx.event_set_field(String("handled"), to_bytes(Tag.Byte(1))) {}
+    if let err(_) = ctx.event_set_field(String("cooldown_ticks"), to_bytes(Tag.Int(10))) {}
+}
+
+// --- Obituary handling ---------------------------------------------------------------------------
+
+fn is_obituary_stack(stack: Tag) -> bool {
+    let Tag.Compound(m) = stack else return false
+    let Tag.String(id) = m.find("id") else return false
+    return id == OBITUARY_ITEM_ID
+}
+
+fn extract_death_id_from_obituary(stack: Tag) -> String? {
+    let Tag.Compound(m) = stack else return none
+    let Tag.Compound(comps) = m.find("components") else return none
+    if let Tag.Compound(custom) = comps.find("minecraft:custom_data") {
+        if let Tag.String(id_str) = custom.find("gravestone_death_id") {
+            if not id_str.is_empty() {
+                return some(id_str.copy())
+            }
+        }
+    }
+    if let Tag.Compound(death_info) = comps.find("gravestone:death") {
+        if let Tag.IntArray(arr) = death_info.find("DeathID") {
+            if let u = uuid_from_int_array(arr) {
+                return some(uuid_to_string(u))
+            }
+        }
+    }
+    return none
+}
+
+fn handle_obituary_use(ctx: RegionCtx, player: Player, stack: Tag) ! AbiError {
+    var death_id_opt = extract_death_id_from_obituary(stack)
+    if death_id_opt == none {
+        let u_str = uuid_to_string(try ctx.player_uuid(player))
+        let meta = load_player_meta_region(ctx, u_str)
+        if not meta.latest_death_id.is_empty() {
+            death_id_opt = some(meta.latest_death_id)
+        }
+    }
+    let death_id = death_id_opt else {
+        send_chat_region(ctx, player, "<red>[GraveStone] <gray>No death record found for this obituary.", true)
+        return
+    }
+    let grave = load_death(ctx.token, death_id) else {
+        send_chat_region(ctx, player, "<red>[GraveStone] <gray>Death record no longer exists.", true)
+        return
+    }
+
+    // Send native NeoForge MessageOpenObituary (gravestone:open_obituary) payload: nameless Death NBT compound.
+    let death_nbt = to_bytes(grave.to_death_nbt())
+    if let ok(conn) = ctx.player_connection(player) {
+        if let err(e) = ctx.custom_payload_send(conn, String(CHANNEL_OPEN_OBITUARY), death_nbt) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "gravestone: obituary payload failed: {e}") {}
+        }
+    }
+
+    let status = if grave.recovered { "<green>(Recovered)" } else { "<yellow>(Active)" }
+    let count = if grave.recovered { String() } else { " <gray>(Stacks: {grave.items.len()})" }
+    send_chat_region(
+        ctx,
+        player,
+        "<gold>[Obituary] <white>{grave.owner_name}<gray>'s grave {status}<gray>: <yellow>{grave.x}, {grave.y}, {grave.z} <gray>in <aqua>{grave.world}{count}.",
+        false,
+    )
+}
+
+fn build_obituary_live_stack(item_id: u32, grave: GraveRecord) -> List<u8> {
+    var components = LinkedMap<String, Tag>()
+
+    // gravestone:death component matching DeathInfo.CODEC ({PlayerUUID, DeathID}).
+    var death_info = LinkedMap<String, Tag>()
+    death_info.insert(String("PlayerUUID"), Tag.IntArray(uuid_to_int_array(grave.owner_uuid)))
+    death_info.insert(String("DeathID"), Tag.IntArray(uuid_to_int_array(grave.death_id)))
+    components.insert(String("gravestone:death"), Tag.Compound(death_info))
+
+    // Custom display name.
+    var name_tag = LinkedMap<String, Tag>()
+    name_tag.insert(String("text"), Tag.String("Obituary: {grave.owner_name}"))
+    name_tag.insert(String("color"), Tag.String(String("gold")))
+    name_tag.insert(String("italic"), Tag.Byte(0))
+    components.insert(String("minecraft:custom_name"), Tag.Compound(name_tag))
+
+    // Lore lines with death coordinates, dimension, item count, and hint.
+    var lore = List<Tag>()
+    lore.push(text_tag("Location: {grave.x}, {grave.y}, {grave.z}", "gray"))
+    lore.push(text_tag("Dimension: {grave.world}", "dark_gray"))
+    lore.push(text_tag("Stacks saved: {grave.items.len()}", "gray"))
+    lore.push(text_tag("Right-click to view grave details", "yellow"))
+    components.insert(String("minecraft:lore"), Tag.List(lore))
+
+    // Server-side lookup metadata in minecraft:custom_data.
+    var custom = LinkedMap<String, Tag>()
+    custom.insert(String("gravestone_death_id"), Tag.String(uuid_to_string(grave.death_id)))
+    custom.insert(String("gravestone_owner"), Tag.String(uuid_to_string(grave.owner_uuid)))
+    custom.insert(String("gravestone_world"), Tag.String(grave.world.copy()))
+    custom.insert(String("gravestone_time"), Tag.Long(grave.timestamp))
+    custom.insert(String("gravestone_x"), Tag.Int(grave.x))
+    custom.insert(String("gravestone_y"), Tag.Int(grave.y))
+    custom.insert(String("gravestone_z"), Tag.Int(grave.z))
+    components.insert(String("minecraft:custom_data"), Tag.Compound(custom))
+
+    var out = List<u8>()
+    put_u32_le(mut out, item_id)
+    put_u32_le(mut out, 1u32)
+    out.extend(to_bytes(Tag.Compound(components)))
+    return out
+}
+
+fn text_tag(text: String, color: str) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("text"), Tag.String(text.copy()))
+    m.insert(String("color"), Tag.String(String(color)))
+    m.insert(String("italic"), Tag.Byte(0))
+    return Tag.Compound(m)
+}
+
+// --- Inventory capture & restoration -------------------------------------------------------------
+
+fn parse_live_player_stacks(raw: List<u8>) -> List<SlotSnap> {
+    var out = List<SlotSnap>()
+    var at = 0usize
+    var slot = 0u32
+    while slot < PLAYER_SLOT_COUNT and at + 4 <= raw.len() {
+        let sz = usize(u32_le(raw, at))
+        at += 4
+        if at + sz > raw.len() { break }
+        if sz >= 8 {
+            let item_id = u32_le(raw, at)
+            let count = i32.wrap(u32_le(raw, at + 4))
+            var comps = List<u8>()
+            if sz > 8 {
+                comps.reserve(sz - 8)
+                for j in at + 8..at + sz {
+                    comps.push(raw[j])
+                }
+            }
+            if count > 0 {
+                out.push(SlotSnap { slot: slot, item_id: item_id, count: count, components: comps })
+            }
+        }
+        at += sz
+        slot += 1
+    }
+    return out
+}
+
+/// Matches Calcite's authoritative `drops` list against the pre-death 41-slot snapshot
+/// in drop_all iteration order (0..35 main/hotbar, 40 offhand, 36..39 armor).
+fn match_drops_to_slots(ctx: RegionCtx, drops: List<Tag>, snaps: List<SlotSnap>) -> List<SavedItem> {
+    // Reorder snapshots into Calcite's exact drop_all order so duplicate identical stacks keep exact slots.
+    var ordered = List<SlotSnap>()
+    for s in snaps {
+        if s.slot < 36 { ordered.push(s.copy()) }
+    }
+    for s in snaps {
+        if s.slot == 40 { ordered.push(s.copy()) }
+    }
+    for s in snaps {
+        if s.slot >= 36 and s.slot <= 39 { ordered.push(s.copy()) }
+    }
+    var used = List<bool>()
+    for _ in 0..ordered.len() { used.push(false) }
+
+    var saved = List<SavedItem>()
+    saved.reserve(drops.len())
+    for drop in drops {
+        let (drop_id, drop_count, drop_comps) = stack_match_key(ctx, drop.copy())
+        var matched_slot: i32 = -1
+        if drop_id != 0 {
+            for i in 0..ordered.len() {
+                if used[i] { continue }
+                if ordered[i].item_id == drop_id and ordered[i].count == drop_count and ordered[i].components == drop_comps {
+                    used[i] = true
+                    matched_slot = i32.wrap(ordered[i].slot)
+                    break
+                }
+            }
+        }
+        saved.push(SavedItem { slot: matched_slot, stack: drop.copy() })
+    }
+    // A fatal hit can change durability after the previous live tick. Match an unambiguous
+    // remaining item only after exact matches have reserved their slots.
+    for item in mut saved {
+        if item.slot >= 0 { continue }
+        let (id, _, _) = stack_match_key(ctx, item.stack)
+        if id == 0 { continue }
+        var candidate: usize? = none
+        for i in 0..ordered.len() {
+            if used[i] or ordered[i].item_id != id { continue }
+            if candidate != none {
+                candidate = none
+                break
+            }
+            candidate = some(i)
+        }
+        if let i = candidate {
+            used[i] = true
+            item.slot = i32.wrap(ordered[i].slot)
+        }
+    }
+    return saved
+}
+
+fn stack_match_key(ctx: RegionCtx, stack: Tag) -> (u32, i32, List<u8>) {
+    let Tag.Compound(m) = stack else return (0u32, 0, [])
+    let Tag.String(id_str) = m.find("id") else return (0u32, 0, [])
+    let count = if let Tag.Int(c) = m.find("count") { c } else { 1 }
+    let ok(entry) = ctx.id_resolve(REGISTRY_ITEM, id_str.copy()) else return (0u32, count, [])
+    let item_id = u32.wrap(entry.raw & 0x7FFFFFFFu64)
+    var comp_bytes = List<u8>()
+    if let Tag.Compound(c) = m.find("components") {
+        if not c.is_empty() {
+            comp_bytes = to_bytes(Tag.Compound(c.copy()))
+        }
+    }
+    return (item_id, count, comp_bytes)
+}
+
+/// Reserve original slots first, including equipment, before using any as fallbacks.
+/// Every write is staged by the host until the region task returns successfully.
+fn restore_items_to_player(ctx: RegionCtx, player: Player, world: World, grave: GraveRecord) -> usize ! AbiError {
+    let inv = try ctx.player_inventory(player)
+    var occupied = List<bool>()
+    for slot in 0u32..PLAYER_SLOT_COUNT {
+        occupied.push(not (try ctx.inventory_get(inv, slot)).is_empty())
+    }
+    var remaining = List<SavedItem>()
+    for item in grave.items {
+        if item.slot >= 0 and item.slot < i32.wrap(PLAYER_SLOT_COUNT) and not occupied[usize.wrap(item.slot)] {
+            try ctx.inventory_set(inv, u32.wrap(item.slot), to_bytes(item.stack))
+            occupied[usize.wrap(item.slot)] = true
+        } else {
+            remaining.push(item.copy())
+        }
+    }
+
+    var overflow = 0usize
+    for item in remaining {
+        if let slot = preferred_equipment_slot(item.stack) {
+            if not occupied[usize(slot)] {
+                try ctx.inventory_set(inv, slot, to_bytes(item.stack))
+                occupied[usize(slot)] = true
+                continue
+            }
+        }
+        var slot = 0usize
+        while slot < 36 and occupied[slot] { slot += 1 }
+        if slot < 36 {
+            try ctx.inventory_set(inv, u32.wrap(slot), to_bytes(item.stack))
+            occupied[slot] = true
+        } else {
+            let entity = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:item"))
+            var nbt = LinkedMap<String, Tag>()
+            nbt.insert(String("Item"), item.stack.copy())
+            nbt.insert(String("PickupDelay"), Tag.Short(10i16))
+            let at = Vec3 { x: f64(grave.x) + 0.5, y: f64(grave.y) + 0.25, z: f64(grave.z) + 0.5 }
+            _ = try ctx.entity_spawn(world, entity, at, to_bytes(Tag.Compound(nbt)))
+            overflow += 1
+        }
+    }
+    return overflow
+}
+
+fn preferred_equipment_slot(stack: Tag) -> u32? {
+    let Tag.Compound(m) = stack else return none
+    let Tag.String(id) = m.find("id") else return none
+    if id.ends_with("_boots") { return some(36u32) }
+    if id.ends_with("_leggings") { return some(37u32) }
+    if id.ends_with("_chestplate") or id == "minecraft:elytra" { return some(38u32) }
+    if id.ends_with("_helmet") or id == "minecraft:carved_pumpkin" or id == "minecraft:turtle_helmet" { return some(39u32) }
+    if id == "minecraft:shield" or id == "minecraft:totem_of_undying" { return some(40u32) }
+    return none
+}
+
+// --- Safe placement helpers ----------------------------------------------------------------------
+
+fn find_grave_pos(ctx: RegionCtx, world: World, dx: i32, dy: i32, dz: i32, bounds: WorldBounds) -> BlockPos? {
+    let min_y = bounds.min_y + 1
+    let max_y = bounds.max_y
+    let start_y = dy.max(min_y).min(max_y)
+
+    // Start at the surface for a void death, or build a platform above the void in the End.
+    if dy < min_y {
+        if let ok(top) = ctx.world_top_y(world, dx, dz, HEIGHTMAP_MOTION_BLOCKING) {
+            let surface = BlockPos { x: dx, y: top.max(min_y).min(max_y), z: dz }
+            if can_place_grave_at(ctx, world, surface) { return some(surface) }
+        }
+    }
+    // Scan to the top of a lava lake or through a column of solid blocks.
+    for y in start_y..=max_y {
+        let pos = BlockPos { x: dx, y: y, z: dz }
+        if can_place_grave_at(ctx, world, pos) { return some(pos) }
+        if y >= start_y + 16 { break }
+    }
+    for r in 1..=5 {
+        for off_y in [0, 1, -1, 2, -2, 3] {
+            let y = start_y + off_y
+            if y < min_y or y > max_y { continue }
+            for ox in -r..=r {
+                for oz in -r..=r {
+                    if ox.abs() != r and oz.abs() != r { continue }
+                    let pos = BlockPos { x: dx + ox, y: y, z: dz + oz }
+                    if can_place_grave_at(ctx, world, pos) { return some(pos) }
+                }
+            }
+        }
+    }
+    for y in start_y + 17..=max_y {
+        let pos = BlockPos { x: dx, y: y, z: dz }
+        if can_place_grave_at(ctx, world, pos) { return some(pos) }
+    }
+    return none
+}
+
+fn can_place_grave_at(ctx: RegionCtx, world: World, pos: BlockPos) -> bool {
+    let ok(state) = ctx.block_get(world, pos) else return false
+    let ok(name) = ctx.block_state_name(state) else return false
+    if not is_grave_replaceable(block_base_name(name)) { return false }
+    let below = BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }
+    let ok(support) = ctx.block_get(world, below) else return false
+    let ok(base) = ctx.block_state_name(support) else return false
+    if block_base_name(base) == "minecraft:void_air" { return false }
+    let ok(dim) = ctx.world_name(world) else return false
+    let ok(existing) = load_grave(ctx.token, dim, pos) else return false
+    return existing == none
+}
+
+fn block_base_name(state_name: String) -> String {
+    if let (id, _) = state_name.split_once("[") {
+        return id
+    }
+    return state_name.copy()
+}
+
+fn is_grave_replaceable(base: String) -> bool {
+    return match base {
+        "minecraft:air" | "minecraft:cave_air" => true,
+        "minecraft:water" => true,
+        "minecraft:short_grass" | "minecraft:tall_grass" | "minecraft:fern" | "minecraft:large_fern" => true,
+        "minecraft:snow" | "minecraft:vine" | "minecraft:dead_bush" | "minecraft:fire" | "minecraft:soul_fire" => true,
+        "minecraft:seagrass" | "minecraft:tall_seagrass" | "minecraft:kelp" | "minecraft:kelp_plant" => true,
+        "minecraft:dandelion" | "minecraft:poppy" | "minecraft:blue_orchid" | "minecraft:allium" => true,
+        "minecraft:azure_bluet" | "minecraft:red_tulip" | "minecraft:orange_tulip" | "minecraft:white_tulip" => true,
+        "minecraft:pink_tulip" | "minecraft:oxeye_daisy" | "minecraft:cornflower" | "minecraft:lily_of_the_valley" => true,
+        "minecraft:sunflower" | "minecraft:lilac" | "minecraft:rose_bush" | "minecraft:peony" => true,
+        "minecraft:brown_mushroom" | "minecraft:red_mushroom" => true,
+        "minecraft:oak_sapling" | "minecraft:spruce_sapling" | "minecraft:birch_sapling" => true,
+        "minecraft:jungle_sapling" | "minecraft:acacia_sapling" | "minecraft:dark_oak_sapling" => true,
+        "minecraft:cherry_sapling" | "minecraft:mangrove_propagule" | "minecraft:pale_oak_sapling" => true,
+        "minecraft:glow_lichen" | "minecraft:bush" | "minecraft:wildflowers" | "minecraft:leaf_litter" => true,
+        "minecraft:short_dry_grass" | "minecraft:tall_dry_grass" => true,
+        _ => false,
+    }
+}
+
+/// Opposite horizontal direction to the player's yaw (matching GraveStone DeathEvents).
+fn facing_opposite_yaw(yaw: f32) -> str {
+    var norm = yaw % 360.0f32
+    if norm < 0.0f32 { norm += 360.0f32 }
+    if norm >= 45.0f32 and norm < 135.0f32 { return "east" }
+    if norm >= 135.0f32 and norm < 225.0f32 { return "south" }
+    if norm >= 225.0f32 and norm < 315.0f32 { return "west" }
+    return "north"
+}
+
+fn is_keep_inventory_on(ctx: RegionCtx, world: World) -> bool {
+    if let ok(val) = ctx.world_game_rule(world, String("keep_inventory")) {
+        return val == "true"
+    }
+    if let ok(val) = ctx.world_game_rule(world, String("keepInventory")) {
+        return val == "true"
+    }
+    return false
+}
+
+fn can_recover_grave(ctx: RegionCtx, actor: Uuid, owner: Uuid) -> bool {
+    if actor.most == owner.most and actor.least == owner.least {
+        return true
+    }
+    if let ok(op_level) = ctx.player_op_level(actor) {
+        if op_level >= OP_LEVEL_MODERATOR {
+            return true
+        }
+    }
+    return false
+}
+
+// --- GraveRecord serialization & GraveStoneTileEntity / MessageOpenObituary NBT ------------------
+
+impl GraveRecord {
+    fn to_nbt(self) -> Tag {
+        var m = LinkedMap<String, Tag>()
+        m.insert(String("version"), Tag.Int(1))
+        m.insert(String("death_id_most"), Tag.Long(i64.wrap(self.death_id.most)))
+        m.insert(String("death_id_least"), Tag.Long(i64.wrap(self.death_id.least)))
+        m.insert(String("owner_most"), Tag.Long(i64.wrap(self.owner_uuid.most)))
+        m.insert(String("owner_least"), Tag.Long(i64.wrap(self.owner_uuid.least)))
+        m.insert(String("owner_name"), Tag.String(self.owner_name.copy()))
+        m.insert(String("world"), Tag.String(self.world.copy()))
+        m.insert(String("x"), Tag.Int(self.x))
+        m.insert(String("y"), Tag.Int(self.y))
+        m.insert(String("z"), Tag.Int(self.z))
+        m.insert(String("pos_x"), Tag.Double(self.pos_x))
+        m.insert(String("pos_y"), Tag.Double(self.pos_y))
+        m.insert(String("pos_z"), Tag.Double(self.pos_z))
+        m.insert(String("timestamp"), Tag.Long(self.timestamp))
+        m.insert(String("xp"), Tag.Int(self.xp))
+        m.insert(String("recovered"), Tag.Byte(if self.recovered { 1 } else { 0 }))
+        var item_list = List<Tag>()
+        for it in self.items {
+            var entry = LinkedMap<String, Tag>()
+            entry.insert(String("slot"), Tag.Int(it.slot))
+            entry.insert(String("stack"), it.stack.copy())
+            item_list.push(Tag.Compound(entry))
+        }
+        m.insert(String("items"), Tag.List(item_list))
+        return Tag.Compound(m)
+    }
+
+    fn from_nbt(tag: Tag) -> GraveRecord? {
+        let Tag.Compound(m) = tag else return none
+        let Tag.Int(version) = m.find("version") else return none
+        if version != 1 { return none }
+        let Tag.Long(dm) = m.find("death_id_most") else return none
+        let Tag.Long(dl) = m.find("death_id_least") else return none
+        let Tag.Long(om) = m.find("owner_most") else return none
+        let Tag.Long(ol) = m.find("owner_least") else return none
+        let Tag.String(owner_name) = m.find("owner_name") else return none
+        let Tag.String(world) = m.find("world") else return none
+        let Tag.Int(x) = m.find("x") else return none
+        let Tag.Int(y) = m.find("y") else return none
+        let Tag.Int(z) = m.find("z") else return none
+        let pos_x = if let Tag.Double(v) = m.find("pos_x") { v } else { f64(x) + 0.5 }
+        let pos_y = if let Tag.Double(v) = m.find("pos_y") { v } else { f64(y) }
+        let pos_z = if let Tag.Double(v) = m.find("pos_z") { v } else { f64(z) + 0.5 }
+        let timestamp = if let Tag.Long(v) = m.find("timestamp") { v } else { 0 }
+        let xp = if let Tag.Int(v) = m.find("xp") { v } else { 0 }
+        let recovered = if let Tag.Byte(b) = m.find("recovered") { b != 0 } else { false }
+        var items = List<SavedItem>()
+        let Tag.List(list) = m.find("items") else return none
+        for elem in list {
+            let Tag.Compound(em) = elem else return none
+            let Tag.Int(slot) = em.find("slot") else return none
+            let Tag.Compound(stack) = em.find("stack") else return none
+            let Tag.String(id) = stack.find("id") else return none
+            if id.is_empty() or id == "minecraft:air" { return none }
+            if let count = stack.find("count") {
+                let Tag.Int(n) = count else return none
+                if n <= 0 { return none }
+            }
+            items.push(SavedItem { slot: slot, stack: Tag.Compound(stack.copy()) })
+        }
+        if items.is_empty() and not recovered { return none }
+        return some(GraveRecord {
+            death_id: Uuid { most: u64.wrap(dm), least: u64.wrap(dl) },
+            owner_uuid: Uuid { most: u64.wrap(om), least: u64.wrap(ol) },
+            owner_name: owner_name.copy(),
+            world: world.copy(),
+            x: x,
+            y: y,
+            z: z,
+            pos_x: pos_x,
+            pos_y: pos_y,
+            pos_z: pos_z,
+            timestamp: timestamp,
+            xp: xp,
+            items: items,
+            recovered: recovered,
+        })
+    }
+
+    /// Encodes exact `de.maxhenkel.gravestone.corelib.death.Death` compound format
+    /// used by `GraveStoneTileEntity` ("Death" child) and `MessageOpenObituary` (root).
+    fn to_death_nbt(self) -> Tag {
+        var d = LinkedMap<String, Tag>()
+        d.insert(String("Id"), Tag.IntArray(uuid_to_int_array(self.death_id)))
+        d.insert(String("PlayerUuid"), Tag.IntArray(uuid_to_int_array(self.owner_uuid)))
+        d.insert(String("PlayerName"), Tag.String(self.owner_name.copy()))
+        var main_inv = List<Tag>()
+        var armor_inv = List<Tag>()
+        var offhand_inv = List<Tag>()
+        var extra_items = List<Tag>()
+        for it in self.items {
+            if it.slot >= 0 and it.slot < 36 {
+                main_inv.push(stack_with_slot(it.stack.copy(), i8.wrap(it.slot)))
+            } else if it.slot >= 36 and it.slot <= 39 {
+                armor_inv.push(stack_with_slot(it.stack.copy(), i8.wrap(it.slot - 36)))
+            } else if it.slot == 40 {
+                offhand_inv.push(stack_with_slot(it.stack.copy(), 0i8))
+            } else {
+                extra_items.push(it.stack.copy())
+            }
+        }
+        d.insert(String("MainInventory"), Tag.List(main_inv))
+        d.insert(String("ArmorInventory"), Tag.List(armor_inv))
+        d.insert(String("OffHandInventory"), Tag.List(offhand_inv))
+        d.insert(String("Items"), Tag.List(extra_items))
+        d.insert(String("Equipment"), Tag.List([]))
+        d.insert(String("Timestamp"), Tag.Long(self.timestamp))
+        d.insert(String("Experience"), Tag.Int(self.xp))
+        d.insert(String("PosX"), Tag.Double(self.pos_x))
+        d.insert(String("PosY"), Tag.Double(self.pos_y))
+        d.insert(String("PosZ"), Tag.Double(self.pos_z))
+        d.insert(String("Dimension"), Tag.String(self.world.copy()))
+        d.insert(String("Model"), Tag.Byte(0i8))
+        return Tag.Compound(d)
+    }
+
+    /// Encodes `GraveStoneTileEntity` NBT ({Death: {...}}) synced to NeoForge clients so
+    /// GravestoneRenderer renders the player's name on the gravestone.
+    fn to_block_entity_nbt(self) -> Tag {
+        var root = LinkedMap<String, Tag>()
+        root.insert(String("Death"), self.to_death_nbt())
+        return Tag.Compound(root)
+    }
+}
+
+fn stack_with_slot(stack: Tag, slot: i8) -> Tag {
+    let Tag.Compound(m) = stack else return stack.copy()
+    var copy = m.copy()
+    copy.insert(String("Slot"), Tag.Byte(slot))
+    return Tag.Compound(copy)
+}
+
+// --- Persistent storage helpers ------------------------------------------------------------------
+
+fn grave_storage_key(world: String, x: i32, y: i32, z: i32) -> String {
+    return "grave:{world}:{x},{y},{z}"
+}
+
+fn death_storage_key(death_id: String) -> String {
+    return "death:{death_id}"
+}
+
+fn player_storage_key(uuid_str: String) -> String {
+    return "player:{uuid_str}"
+}
+
+fn grave_file(world: String, pos: BlockPos) -> String {
+    // Colons and slashes in resource identifiers cannot be used as path components.
+    let dimension = world.replace(":", "@").replace("/", "+")
+    return "graves/{dimension}_{pos.x}_{pos.y}_{pos.z}.nbt"
+}
+
+fn decode_active(bytes: List<u8>, world: String, pos: BlockPos) -> GraveRecord ! AbiError {
+    let grave = GraveRecord.from_nbt(try one_tag(bytes)) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    if grave.recovered or grave.world != world or grave.x != pos.x or grave.y != pos.y or grave.z != pos.z {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return grave
+}
+
+// These two reads are available to both the region event and the live chunk callback.
+fn saved_record(token: u64, key: String) -> List<u8> ! AbiError {
+    var bytes = List<u8>()
+    let status = abi.data_read(token, DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, key, mut bytes)
+    if status < 0 { fail AbiError { code: status } }
+    return bytes
+}
+
+fn load_grave(token: u64, world: String, pos: BlockPos) -> GraveRecord? ! AbiError {
+    var bytes = List<u8>()
+    let status = abi.data_folder_read(token, grave_file(world, pos), mut bytes)
+    if status == STATUS_NOT_FOUND {
+        // Also reads pre-data-folder graves in the original global.dat format.
+        bytes = try saved_record(token, grave_storage_key(world, pos.x, pos.y, pos.z))
+        if bytes.is_empty() { return none }
+    } else if status < 0 {
+        fail AbiError { code: status }
+    }
+    return some(try decode_active(bytes, world, pos))
+}
+
+fn load_death(token: u64, death_id: String) -> GraveRecord? {
+    let ok(bytes) = saved_record(token, death_storage_key(death_id)) else return none
+    let ok(Tag.Compound(fields)) = one_tag(bytes) else return none
+    let record = if let Tag.String(key) = fields.find("grave_key") {
+        let ok(active) = saved_record(token, key.copy()) else return none
+        let ok(tag) = one_tag(active) else return none
+        tag
+    } else {
+        // Recovered obituaries and older saves carry their own death metadata.
+        Tag.Compound(fields.copy())
+    }
+    let grave = GraveRecord.from_nbt(record) else return none
+    if uuid_to_string(grave.death_id) != death_id { return none }
+    return some(grave)
+}
+
+fn mark_grave_recovered_region(ctx: RegionCtx, grave: GraveRecord) ! AbiError {
+    let g_key = grave_storage_key(grave.world.copy(), grave.x, grave.y, grave.z)
+    // Remove the journaled active record in the same call as the inventory edits.
+    if let err(e) = ctx.data_remove(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, g_key.copy()) {
+        if e.code != STATUS_NOT_FOUND { fail e }
+    }
+    // Keep death history marked as recovered so obituaries still show death info cleanly.
+    var updated = grave.copy()
+    updated.recovered = true
+    updated.items.clear()
+    let d_id_str = uuid_to_string(updated.death_id)
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, death_storage_key(d_id_str), to_bytes(updated.to_nbt()))
+
+    let u_str = uuid_to_string(updated.owner_uuid)
+    var meta = load_player_meta_region(ctx, u_str.copy())
+    var remaining = List<String>()
+    for k in meta.active_graves {
+        if k != g_key { remaining.push(k.copy()) }
+    }
+    meta.active_graves = remaining
+    save_player_meta_region(ctx, u_str, meta)
+    let pos = BlockPos { x: grave.x, y: grave.y, z: grave.z }
+    if let err(e) = ctx.data_folder_remove(grave_file(grave.world, pos)) {
+        if e.code != STATUS_NOT_FOUND { fail e }
+    }
+}
+
+fn player_meta_to_nbt(meta: PlayerMeta) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("latest_death_id"), Tag.String(meta.latest_death_id.copy()))
+    m.insert(String("pending_obituary_id"), Tag.String(meta.pending_obituary_id.copy()))
+    var list = List<Tag>()
+    for k in meta.active_graves {
+        list.push(Tag.String(k.copy()))
+    }
+    m.insert(String("active_graves"), Tag.List(list))
+    return Tag.Compound(m)
+}
+
+fn player_meta_from_nbt(tag: Tag) -> PlayerMeta {
+    var meta = PlayerMeta {}
+    let Tag.Compound(m) = tag else return meta
+    if let Tag.String(s) = m.find("latest_death_id") { meta.latest_death_id = s.copy() }
+    if let Tag.String(s) = m.find("pending_obituary_id") { meta.pending_obituary_id = s.copy() }
+    if let Tag.List(list) = m.find("active_graves") {
+        for elem in list {
+            if let Tag.String(k) = elem { meta.active_graves.push(k.copy()) }
+        }
+    }
+    return meta
+}
+
+fn load_player_meta_region(ctx: RegionCtx, uuid_str: String) -> PlayerMeta {
+    let ok(bytes) = ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, player_storage_key(uuid_str)) else return PlayerMeta {}
+    if bytes.is_empty() { return PlayerMeta {} }
+    let ok(tag) = from_bytes(bytes) else return PlayerMeta {}
+    return player_meta_from_nbt(tag)
+}
+
+fn load_player_meta_live(ctx: LiveCtx, uuid_str: String) -> PlayerMeta {
+    let ok(bytes) = ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, player_storage_key(uuid_str)) else return PlayerMeta {}
+    if bytes.is_empty() { return PlayerMeta {} }
+    let ok(tag) = from_bytes(bytes) else return PlayerMeta {}
+    return player_meta_from_nbt(tag)
+}
+
+fn save_player_meta_region(ctx: RegionCtx, uuid_str: String, meta: PlayerMeta) {
+    if let err(e) = ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, player_storage_key(uuid_str), to_bytes(player_meta_to_nbt(meta))) {
+        if let err(_) = ctx.log(LOG_LEVEL_WARN, "gravestone: could not save obituary metadata for {uuid_str}: {e}") {}
+    }
+}
+
+fn save_player_meta_live(ctx: LiveCtx, uuid_str: String, meta: PlayerMeta) {
+    if let err(e) = ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, player_storage_key(uuid_str), to_bytes(player_meta_to_nbt(meta))) {
+        if let err(_) = ctx.log(LOG_LEVEL_WARN, "gravestone: could not save obituary metadata for {uuid_str}: {e}") {}
+    }
+}
+
+// --- Chat & UUID utilities -----------------------------------------------------------------------
+
+fn send_chat_region(ctx: RegionCtx, player: Player, markup: String, overlay: bool) {
+    let text = match ctx.text_parse(markup.copy()) {
+        ok(b) => b,
+        err(_) => to_bytes(Tag.String(markup.copy())),
+    }
+    if let err(_) = ctx.player_send(player, text, overlay) {}
+}
+
+fn make_uuid_v4(a: u64, b: u64) -> Uuid {
+    let most = (a & 0xFFFFFFFFFFFF0FFFu64) | 0x0000000000004000u64
+    let least = (b & 0x3FFFFFFFFFFFFFFFu64) | 0x8000000000000000u64
+    return Uuid { most: most, least: least }
+}
+
+fn uuid_to_int_array(u: Uuid) -> List<i32> {
+    return [
+        i32.wrap(u.most >> 32),
+        i32.wrap(u.most & 0xFFFFFFFFu64),
+        i32.wrap(u.least >> 32),
+        i32.wrap(u.least & 0xFFFFFFFFu64),
+    ]
+}
+
+fn uuid_from_int_array(arr: List<i32>) -> Uuid? {
+    if arr.len() != 4 { return none }
+    let most = (u64(u32.wrap(arr[0])) << 32) | u64(u32.wrap(arr[1]))
+    let least = (u64(u32.wrap(arr[2])) << 32) | u64(u32.wrap(arr[3]))
+    return some(Uuid { most: most, least: least })
+}
+
+fn uuid_to_string(u: Uuid) -> String {
+    let hex = "{u.most:016x}{u.least:016x}"
+    return "{hex[0..8]}-{hex[8..12]}-{hex[12..16]}-{hex[16..20]}-{hex[20..]}"
+}
+
+fn uuid_from_string(s: String) -> Uuid? {
+    let clean = s.replace("-", "")
+    if clean.len() != 32 { return none }
+    let most = parse_hex_u64(clean[0..16]) else return none
+    let least = parse_hex_u64(clean[16..32]) else return none
+    return some(Uuid { most: most, least: least })
+}
+
+fn parse_hex_u64(hex: String) -> u64? {
+    let bytes = hex.to_bytes()
+    if bytes.len() != 16 { return none }
+    var v = 0u64
+    for b in bytes {
+        let d: u64 = if b >= b'0' and b <= b'9' {
+            u64(b - b'0')
+        } else if b >= b'a' and b <= b'f' {
+            u64(b - b'a') + 10
+        } else if b >= b'A' and b <= b'F' {
+            u64(b - b'A') + 10
+        } else {
+            return none
+        }
+        v = (v << 4) | d
+    }
+    return some(v)
+}

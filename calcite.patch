@@ -1,0 +1,502 @@
+--- a/src/server/network.calx
++++ b/src/server/network.calx
+@@ -7,6 +7,7 @@
+ module server.network
+
+ import server.address_limit.{LatelyNamed, is_public}
++import server.neoforge.{NeoForgeData, config_register_bytes, frozen_mapping, initial_register_bytes}
+ import server.profile_cache.{ProfileCache}
+ import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
+ import auth.services.{Asked, JoinCheck, KeySet, Looked, Services, named_answer, profile_answer}
+@@ -112,7 +113,7 @@
+ import plugin.virtual.{Spec, VirtualOp, is_fake_id, object_handle}
+ import plugin.virtual_dialog.{Dialog, action_path, answer_bytes, read_answer, wire_dialog}
+ import plugin.abi_v1.{CALL_KIND_DIALOG}
+-import protocol.common.{ModListPayload, ServerboundCustomClickAction}
++import protocol.common.{ModListPayload, ServerboundCustomClickAction, ClientboundPing}
+ import plugin.virtual_hud.{HudView}
+ import protocol.play.{ClientboundTabList}
+ import protocol.play.{ADD_PLAYER, UPDATE_LISTED, UPDATE_LIST_ORDER}
+@@ -795,9 +796,13 @@
+
+ /// A step of configuration, one of vanilla's `ConfigurationTask`s, in the order they run.
+ enum Task {
++    /// NeoForge 26.4.1 pre-opening channel negotiation and frozen registry sync.
++    NeoForgeInit
+     /// The registries: the client says which of the server's packs it has, then gets what it
+     /// lacks.
+     SynchronizeRegistries
++    /// NeoForge 26.4.1 post-tags negotiation (c:version, c:register, config files, data maps, enums, feature flags).
++    NeoForgePost
+     /// Plugins' configuration tasks, in order, which only a server with some runs (CAL-1565).
+     Plugins
+     /// The code of conduct, which the player accepts.
+@@ -820,7 +825,9 @@
+ fn task_name(t: Task?) -> String {
+     let task = t else return String("null")
+     return match task {
++        Task.NeoForgeInit => String("neoforge:init"),
+         Task.SynchronizeRegistries => String("synchronize_registries"),
++        Task.NeoForgePost => String("neoforge:post"),
+         Task.Plugins => String("calcite:plugins"),
+         Task.CodeOfConduct => String("server_code_of_conduct"),
+         Task.ResourcePack => String("server_resource_pack"),
+@@ -1002,6 +1009,7 @@
+     grant_sequences: Box<Map<String, i64>>? = none
+     registry_configuring: bool = false
+     registry_join_waiting: bool = false
++    neoforge_stage: u8 = 0
+     pending_plugin_pack: PluginPackUpdate? = none
+     debug_info: ClientDebugInfo = ClientDebugInfo()
+     // In play: the player in the world.
+@@ -10435,6 +10443,7 @@
+     // Plugins' handshake interceptions, configuration tasks and custom payload channels, none
+     // till the plugin loader sets them (CAL-1565).
+     net_hooks: NetHooks = NetHooks()
++    neoforge: NeoForgeData = NeoForgeData()
+     // The next packet `send_bytes` queues is one a plugin built, which no interception sees
+     // (CAL-2072).
+     plugin_bytes: bool = false
+@@ -36998,28 +37007,58 @@
+         }
+     }
+
++    fn send_opening(mut self, con: mut Connection) {
++        for i in 0..self.configuration.opening.len() {
++            let p = self.configuration.opening[i].copy()
++            self.send_bytes(mut con, p)
++        }
++        if con.rejoin.clear {
++            self.send(mut con, ClientboundStoreCookie { key: Identifier { namespace: "calcite", path: "restart" }, payload: List<u8>() }, State.Configuration)
++        }
++    }
++
++    fn send_nf_payload(mut self, con: mut Connection, ns: str, path: str, data: own List<u8>) {
++        self.send(mut con, ClientboundCustomPayload { channel: Identifier { namespace: String(ns), path: String(path) }, payload: data }, State.Configuration)
++    }
++
++    fn install_neoforge_remaps(self, con: mut Connection) -> bool {
++        for ch in self.neoforge.play_channels {
++            con.hooks.client_channels.insert(ch.copy())
++        }
++        // live_custom is bound only inside a plugin call. Configuration runs outside it.
++        let dr = self.driver.value else return false
++        let custom = dr.host.bindings.custom.copy()
++        for registry in 0..26u32 {
++            if custom.value.custom_count(registry) == 0 { continue }
++            let pairs = frozen_mapping(custom.value, registry, self.neoforge.frozen) else return false
++            if con.hooks.remap.set_for_client(self.net_hooks.server_remap, registry, pairs) != STATUS_OK { return false }
++        }
++        return true
++    }
++
+     // The login is acknowledged, so configuration starts, at `now`, as vanilla's
+     // `startConfiguration`: the brand, the links and the enabled features, then the tasks, the
+     // first of which starts.
+     fn configure(mut self, con: mut Connection, now: u64) {
+         con.outbound = State.Configuration
+         con.keep_alive_time = millis(now)
+-        for i in 0..self.configuration.opening.len() {
+-            let p = self.configuration.opening[i].copy()
+-            self.send_bytes(mut con, p)
+-        }
+-        // The restart cookie its login was handed, emptied, so it's shown to no server again
+-        // (CAL-910).
+-        if con.rejoin.clear {
+-            self.send(mut con, ClientboundStoreCookie { key: Identifier { namespace: "calcite", path: "restart" }, payload: List<u8>() }, State.Configuration)
+-        }
+-        con.tasks = [Task.SynchronizeRegistries]
++        con.hooks.neoforge_client = false
++        con.neoforge_stage = 0
++        let nf = self.neoforge.ensure_loaded()
++        if not nf {
++            self.send_opening(mut con)
++            con.tasks = [Task.SynchronizeRegistries]
++        } else {
++            con.tasks = [Task.NeoForgeInit, Task.SynchronizeRegistries, Task.NeoForgePost]
++        }
+         // Plugins' channels are announced, and their tasks run once the registries are synced
+         // (CAL-1565).
+         if self.net_hooks.active() {
+             con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+-            self.net_hooks.begin_configuration(mut con.hooks)
+-            self.flush_hooks(mut con)
++            if not nf {
++                self.net_hooks.begin_configuration(mut con.hooks)
++                self.flush_hooks(mut con)
++            }
+             if self.net_hooks.has_tasks() {
+                 con.tasks.push(Task.Plugins)
+             }
+@@ -37046,9 +37085,23 @@
+         let task = con.tasks.remove(0)
+         con.task = some(task)
+         match task {
++            Task.NeoForgeInit => {
++                con.neoforge_stage = 0
++                self.send_nf_payload(mut con, "minecraft", "register", initial_register_bytes())
++                self.send_nf_payload(mut con, "neoforge", "register", [0u8])
++                self.send(mut con, ClientboundPing { token: 0 }, State.Configuration)
++            },
+             Task.SynchronizeRegistries => {
+                 let offer = self.configuration.offer.copy()
+                 self.send_bytes_as(mut con, offer, false)
++            },
++            Task.NeoForgePost => {
++                if not con.hooks.neoforge_client {
++                    _ = self.finish_task(mut con, Task.NeoForgePost)
++                    return
++                }
++                con.neoforge_stage = 10
++                self.send_nf_payload(mut con, "c", "version", [1u8, 1u8])
+             },
+             Task.Plugins => {
+                 let now_ms = millis(self.handed_at)
+@@ -37452,13 +37505,95 @@
+             // Plugin channels go to the plugins that registered them; pongs and custom click
+             // actions are for plugins, so far.
+             ConfigurationIn.CustomPayload(c) => {
++                if self.neoforge.active {
++                    let ns = c.channel.namespace.copy()
++                    let path = c.channel.path.copy()
++                    if is(con.task, Task.NeoForgeInit) {
++                        if ns == "neoforge" and path == "register" {
++                            con.hooks.neoforge_client = true
++                            return true
++                        }
++                        if ns == "neoforge" and path == "frozen_registry_sync_completed" and con.neoforge_stage == 1 {
++                            con.neoforge_stage = 2
++                            _ = self.finish_task(mut con, Task.NeoForgeInit)
++                            return true
++                        }
++                    } else if is(con.task, Task.NeoForgePost) {
++                        if ns == "c" and path == "version" and con.neoforge_stage == 10 {
++                            con.neoforge_stage = 11
++                            let creg = self.neoforge.c_register.copy()
++                            self.send_nf_payload(mut con, "c", "register", creg)
++                            return true
++                        }
++                        if ns == "c" and path == "register" and con.neoforge_stage == 11 {
++                            con.neoforge_stage = 12
++                            for i in 0..self.neoforge.configs.len() {
++                                let cfg = self.neoforge.configs[i].copy()
++                                self.send_nf_payload(mut con, "neoforge", "config_file", cfg)
++                            }
++                            let dm = self.neoforge.known_data_maps.copy()
++                            self.send_nf_payload(mut con, "neoforge", "known_registry_data_maps", dm)
++                            return true
++                        }
++                        if ns == "neoforge" and path == "known_registry_data_maps_reply" and con.neoforge_stage == 12 {
++                            con.neoforge_stage = 13
++                            let en = self.neoforge.extensible_enums.copy()
++                            self.send_nf_payload(mut con, "neoforge", "extensible_enum_data", en)
++                            return true
++                        }
++                        if ns == "neoforge" and path == "extensible_enum_ack" and con.neoforge_stage == 13 {
++                            con.neoforge_stage = 14
++                            self.send_nf_payload(mut con, "neoforge", "feature_flags", [0u8])
++                            return true
++                        }
++                        if ns == "neoforge" and path == "feature_flags_ack" and con.neoforge_stage == 14 {
++                            con.neoforge_stage = 15
++                            if not self.install_neoforge_remaps(mut con) {
++                                self.disconnect(mut con, Component.literal("NeoForge registry mismatch"))
++                                return false
++                            }
++                            _ = self.finish_task(mut con, Task.NeoForgePost)
++                            return true
++                        }
++                    }
++                }
+                 if self.net_hooks.active() {
+                     self.plugin_payload(mut con, PROTOCOL_STATE_CONFIGURATION, c, millis(now))
+                 }
+                 self.schedule_about(con, c)
+                 return not con.closing
+             },
+-            ConfigurationIn.Pong(_) => return true,
++            ConfigurationIn.Pong(pong) => {
++                if self.neoforge.active and is(con.task, Task.NeoForgeInit) and con.neoforge_stage == 0 and pong.token == 0 {
++                    if not con.hooks.neoforge_client {
++                        self.send_opening(mut con)
++                        if self.net_hooks.active() {
++                            self.net_hooks.begin_configuration(mut con.hooks)
++                            self.flush_hooks(mut con)
++                        }
++                        _ = self.finish_task(mut con, Task.NeoForgeInit)
++                        return true
++                    }
++                    let nf_net = self.neoforge.neoforge_network.copy()
++                    self.send_nf_payload(mut con, "neoforge", "network", nf_net)
++                    self.send_nf_payload(mut con, "minecraft", "register", config_register_bytes())
++                    self.send_opening(mut con)
++                    if self.net_hooks.active() {
++                        self.net_hooks.begin_configuration(mut con.hooks)
++                        self.flush_hooks(mut con)
++                    }
++                    let fstart = self.neoforge.frozen_start.copy()
++                    self.send_nf_payload(mut con, "neoforge", "frozen_registry_sync_start", fstart)
++                    for i in 0..self.neoforge.frozen.len() {
++                        let blob = self.neoforge.frozen[i].copy()
++                        self.send_nf_payload(mut con, "neoforge", "frozen_registry", blob)
++                    }
++                    self.send_nf_payload(mut con, "neoforge", "frozen_registry_sync_completed", [])
++                    con.neoforge_stage = 1
++                    return true
++                }
++                return true
++            },
+             ConfigurationIn.CustomClickAction(_) => return true,
+             ConfigurationIn.KeepAlive(k) => return self.answer_keep_alive(mut con, k, now),
+             ConfigurationIn.AcceptCodeOfConduct(_) => {
+@@ -184429,8 +184564,25 @@
+         return STATUS_OK
+     }
+
++    // The vanilla cursor and personal crafting slots use command slot IDs. A plugin
++    // menu owns its cursor, and a container hides the personal grid.
++    fn live_menu_slot_status(self, p: usize, slot: u32) -> i32 {
++        let held = self.connections[p] else return STATUS_STALE_HANDLE
++        let c = held.value else return STATUS_STALE_HANDLE
++        if c.player.live_menu != none or (slot != 499 and c.player.container != none) {
++            return STATUS_CONFLICT
++        }
++        return STATUS_OK
++    }
++
+     fn on_live_player_stack(mut self, player: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
+         let p = self.plugin_slot(player.raw) else return STATUS_STALE_HANDLE
++        if slot >= 499 and slot <= 503 {
++            let status = self.live_menu_slot_status(p, slot)
++            if status != STATUS_OK { return status }
++            let stack = self.player_slot_stack(p, i32.wrap(slot))
++            return self.live_put_stack(stack, mut out)
++        }
+         let id = live_inventory_slot(slot) else return STATUS_BAD_ARGUMENT
+         var given: Tag? = none
+         if let held = self.connections[p] {
+@@ -184441,11 +184593,16 @@
+
+     fn on_live_player_stack_set(mut self, player: AbiHandle, slot: u32, stack: List<u8>) -> i32 {
+         let p = self.plugin_slot(player.raw) else return STATUS_STALE_HANDLE
+-        let id = live_inventory_slot(slot) else return STATUS_BAD_ARGUMENT
+         let given = match self.live_stack(stack) {
+             ok(s) => s,
+             err(status) => return status,
+         }
++        if slot >= 499 and slot <= 503 {
++            let status = self.live_menu_slot_status(p, slot)
++            if status != STATUS_OK { return status }
++            return if self.put_player_slot(p, i32.wrap(slot), given) { STATUS_OK } else { STATUS_BAD_ARGUMENT }
++        }
++        let id = live_inventory_slot(slot) else return STATUS_BAD_ARGUMENT
+         if let s = given {
+             if let items = self.packet_items {
+                 if not items.fits_in_save(s, PLAYER_STACK_DEPTH) { return STATUS_BAD_ARGUMENT }
+--- /dev/null
++++ b/src/server/neoforge.calx
+@@ -0,0 +1,106 @@
++/// NeoForge 26.4.1 Configuration handshake and registry sync support for Calcite.
++module server.neoforge
++
++import plugin.registries.{PluginRegistries, registry_name}
++import protocol.wire.{Reader}
++import std.bytes.{put_u32_le}
++import std.fs.{exists, read, read_text}
++
++pub struct NeoForgeData {
++    pub loaded: bool = false
++    pub active: bool = false
++    pub neoforge_network: List<u8> = []
++    pub c_register: List<u8> = []
++    pub frozen_start: List<u8> = []
++    pub frozen: List<List<u8>> = []
++    pub configs: List<List<u8>> = []
++    pub known_data_maps: List<u8> = []
++    pub extensible_enums: List<u8> = []
++    pub play_channels: List<String> = []
++}
++
++impl NeoForgeData {
++    pub fn ensure_loaded(mut self) -> bool {
++        if self.loaded {
++            return self.active
++        }
++        self.loaded = true
++        if not exists(String("neoforge-data/neoforge_network.bin")) {
++            return false
++        }
++        let ok(net) = read(String("neoforge-data/neoforge_network.bin")) else return false
++        let ok(creg) = read(String("neoforge-data/c_register.bin")) else return false
++        let ok(fstart) = read(String("neoforge-data/frozen_registry_sync_start.bin")) else return false
++        let ok(dm) = read(String("neoforge-data/known_registry_data_maps.bin")) else return false
++        let ok(en) = read(String("neoforge-data/extensible_enum_data.bin")) else return false
++        let order = match read_text(String("neoforge-data/frozen_order.txt")) {
++            ok(some(s)) => s,
++            _ => return false,
++        }
++        var frozen = List<List<u8>>()
++        for line in order.split("\n") {
++            let trimmed = line.trim()
++            if trimmed.is_empty() { continue }
++            let ok(bytes) = read("neoforge-data/frozen_registries/{trimmed}") else return false
++            frozen.push(bytes)
++        }
++        var configs = List<List<u8>>()
++        for name in ["cfg_neoforge-synced.toml.bin", "cfg_securitycraft-synced.toml.bin", "cfg_gravestone-synced.toml.bin"] {
++            if let ok(bytes) = read("neoforge-data/{name}") {
++                configs.push(bytes)
++            }
++        }
++        var play_channels = List<String>()
++        if let ok(some(ch_text)) = read_text(String("neoforge-data/play_channels.txt")) {
++            for line in ch_text.split("\n") {
++                let trimmed = line.trim()
++                if not trimmed.is_empty() {
++                    play_channels.push(trimmed.copy())
++                }
++            }
++        }
++        self.neoforge_network = net
++        self.c_register = creg
++        self.frozen_start = fstart
++        self.frozen = frozen
++        self.configs = configs
++        self.known_data_maps = dm
++        self.extensible_enums = en
++        self.play_channels = play_channels
++        self.active = true
++        return true
++    }
++}
++
++pub fn initial_register_bytes() -> List<u8> {
++    let s = String("minecraft:register\0minecraft:unregister\0neoforge:register\0neoforge:network\0neoforge:modded_network_setup_failed\0c:version\0c:register\0")
++    return s.to_bytes()
++}
++
++pub fn config_register_bytes() -> List<u8> {
++    let s = String("minecraft:register\0minecraft:unregister\0neoforge:register\0neoforge:network\0neoforge:modded_network_setup_failed\0c:version\0c:register\0neoforge:split\0neoforge:known_registry_data_maps\0neoforge:extensible_enum_data\0neoforge:frozen_registry_sync_start\0neoforge:feature_flags\0neoforge:feature_flags_ack\0neoforge:frozen_registry_sync_completed\0neoforge:frozen_registry\0neoforge:known_registry_data_maps_reply\0neoforge:extensible_enum_ack\0neoforge:config_file\0")
++    return s.to_bytes()
++}
++
++/// Numeric IDs in a frozen registry need not follow Calcite plugin load order.
++pub fn frozen_mapping(custom: PluginRegistries, registry: u32, frozen: List<List<u8>>) -> List<u8>? {
++    let (path, _) = registry_name(registry)
++    let target = "minecraft:{path}"
++    for blob in frozen {
++        var reader = Reader.new(blob.copy())
++        let ok(name) = reader.string(32767) else return none
++        if name != target { continue }
++        let ok(count) = reader.varint() else return none
++        var pairs = List<u8>()
++        for _ in 0..count {
++            let ok(client) = reader.varint() else return none
++            let ok(key) = reader.string(32767) else return none
++            let server = custom.resolve(registry, key) else continue
++            put_u32_le(mut pairs, server)
++            put_u32_le(mut pairs, u32.wrap(client))
++        }
++        if pairs.len() != 8 * usize(custom.custom_count(registry)) { return none }
++        return some(pairs)
++    }
++    return none
++}
+--- a/src/server/client_ids.calx
++++ b/src/server/client_ids.calx
+@@ -29,7 +29,7 @@
+ import world.stats.{stat_types}
+
+ pub fn mapped(c: ConnHooks, h: NetHooks) -> bool {
+-    return c.remap.count != 0 or c.remap.has_state_fallbacks() or h.server_remap.count != 0 or h.server_remap.biome_bits != 0 or c.viewed(h) or h.block_view.has_block_entities()
++    return c.neoforge_client or c.remap.count != 0 or c.remap.has_state_fallbacks() or h.server_remap.count != 0 or h.server_remap.biome_bits != 0 or c.viewed(h) or h.block_view.has_block_entities()
+ }
+
+ // Whether the client's IDs of the registry aren't the server's: a plugin remaps them, or the
+@@ -113,7 +113,7 @@
+ // The server type determines the unframed option layout, even when the client
+ // assigns that ID to a different particle. Other options stay in the raw tail.
+ fn particle_options(c: ConnHooks, h: NetHooks, id: i32, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+-    if id < 0 or not mapped_stacks(c, h) {
++    if id < 0 or (not c.neoforge_client and not mapped_stacks(c, h)) {
+         return
+     }
+     let name = if let codecs = items { codecs.builtin_name("particle_type", id) } else { none }
+@@ -128,8 +128,12 @@
+     }
+     match kind {
+         "minecraft:block" | "minecraft:block_marker" | "minecraft:falling_dust" | "minecraft:dust_pillar" | "minecraft:block_crumble" => {
+-            if has(c, h, REGISTRY_BLOCK) {
+-                w.varint(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(try r.varint()))))
++            let state = u32.wrap(try r.varint())
++            w.varint(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, state)))
++            if c.neoforge_client {
++                // NeoForge's BlockParticleOption adds Optional<BlockPos> after
++                // the state. Calcite emits these particles without a source pos.
++                w.bool(false)
+             }
+         },
+         "minecraft:item" => {
+@@ -152,7 +156,7 @@
+ }
+
+ fn blast_particle(c: ConnHooks, h: NetHooks, p: mut Particle, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+-    if not p.option.is_empty() and mapped_stacks(c, h) {
++    if not p.option.is_empty() and (c.neoforge_client or mapped_stacks(c, h)) {
+         var r = Reader.new(p.option.copy())
+         var w = Writer.new()
+         try particle_options(c, h, p.id, mut r, mut w, items, streams)
+@@ -167,7 +171,7 @@
+ // Translate while the individual particle boundaries are still known.
+ pub fn client_explosion(c: ConnHooks, h: NetHooks, packet: own ClientboundExplode, items: ItemCodecs?, streams: Streams?) -> ClientboundExplode ! DecodeError {
+     var out = packet
+-    if has(c, h, REGISTRY_PARTICLE_TYPE) or mapped_stacks(c, h) {
++    if c.neoforge_client or has(c, h, REGISTRY_PARTICLE_TYPE) or mapped_stacks(c, h) {
+         if let p = mut out.particle {
+             try blast_particle(c, h, mut p, items, streams)
+         }
+@@ -1134,7 +1138,7 @@
+             }
+         }
+         commands.write(mut w)
+-    } else if id == ClientboundSetEntityData.id(state) and (filter or mapped_stacks(c, h) or has(c, h, REGISTRY_PARTICLE_TYPE) or has(c, h, REGISTRY_VILLAGER_PROFESSION)) {
++    } else if id == ClientboundSetEntityData.id(state) and (filter or c.neoforge_client or mapped_stacks(c, h) or has(c, h, REGISTRY_PARTICLE_TYPE) or has(c, h, REGISTRY_VILLAGER_PROFESSION)) {
+         try entity_data(c, h, mut r, mut w, items, streams)
+     } else if id == ClientboundMapItemData.id(state) and has(c, h, REGISTRY_MAP_DECORATION_TYPE) {
+         w.varint(try r.varint())
+--- a/src/plugin/net_hooks.calx
++++ b/src/plugin/net_hooks.calx
+@@ -798,6 +798,8 @@
+     pub handshake: HandshakeInfo? = none
+     /// The channels its client announced in `minecraft:register`, less those it took back.
+     pub client_channels: Set<String> = Set<String>()
++    /// Negotiated NeoForge connections use extended codecs for some vanilla packets.
++    pub neoforge_client: bool = false
+     /// The IDs its client is sent, where its mods number a registry's entries differently.
+     pub remap: RemapTable = RemapTable()
+     /// The registries whose `remap` changed since its client was last sent the tags in
+--- a/src/test/client_ids.calx
++++ b/src/test/client_ids.calx
+@@ -430,6 +430,9 @@
+             check(client_packet(ConnHooks(), hooks, State.Play, shared.copy(), none, none)! == particle_packet(id, [10], cloud), "{names[i]} block-only map cloud={cloud}")
+             check(client_packet(c, hooks, State.Play, shared.copy(), none, none)! == particle_packet(200, [10], cloud), "{names[i]} combined map cloud={cloud}")
+             check(client_packet(ConnHooks(), NetHooks(), State.Play, shared.copy(), none, none)! == shared, "unmapped {names[i]}")
++            let neo = ConnHooks { neoforge_client: true }
++            check(client_packet(neo, hooks, State.Play, shared.copy(), none, none)! == particle_packet(id, [10, 0], cloud), "NeoForge {names[i]} optional position cloud={cloud}")
++            check(client_packet(neo, NetHooks(), State.Play, shared.copy(), none, none)! == particle_packet(id, [9, 0], cloud), "NeoForge {names[i]} without registry remap cloud={cloud}")
+         }
+         let opaque = particle_packet(200, [9, 1, 0])
+         check(client_packet(c, hooks, State.Play, opaque, none, none)! == particle_packet(id, [9, 1, 0]), "client particle ID does not select option layout")
+@@ -439,7 +442,11 @@
+         var expected = source.copy()
+         expected.particle = some(Particle { id: 200, option: [10] })
+         expected.block_particles[1].particle = Particle { id: 200, option: [10] }
+-        check(encoded_blast(client_explosion(c, hooks, source, none, none)!) == encoded_blast(expected), "explosion {names[i]} options")
++        check(encoded_blast(client_explosion(c, hooks, source.copy(), none, none)!) == encoded_blast(expected), "explosion {names[i]} options")
++        c.neoforge_client = true
++        expected.particle = some(Particle { id: 200, option: [10, 0] })
++        expected.block_particles[1].particle = Particle { id: 200, option: [10, 0] }
++        check(encoded_blast(client_explosion(c, hooks, source, none, none)!) == encoded_blast(expected), "NeoForge explosion {names[i]} optional position")
+     }
+     check(tested == 5, "block particle types")
+ }

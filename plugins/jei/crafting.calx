@@ -1,0 +1,935 @@
+/// Live stack utilities, 3x3 Crafting Table menu engine, and JEI Recipe Transfer executor.
+module crafting
+
+import calcite.{
+    GAME_MODE_CREATIVE, LIVE_MENU_INPUT_CLONE, LIVE_MENU_INPUT_PICKUP,
+    LIVE_MENU_INPUT_PICKUP_ALL, LIVE_MENU_INPUT_QUICK_CRAFT, LIVE_MENU_INPUT_QUICK_MOVE,
+    LIVE_MENU_INPUT_SWAP, LIVE_MENU_INPUT_THROW, LiveCtx, Player, Vec3, World,
+}
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{Tag, decode_any}
+
+pub struct TransferOp {
+    pub inv_slot: i32
+    pub craft_slot: i32
+    pub count: i32
+}
+
+pub struct CraftingSession {
+    pub player: u64
+    pub world: u64
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub window: i32
+    pub grid: List<List<u8>>
+    pub result: List<u8>
+    pub remainders: List<List<u8>>
+    pub carried: List<u8>
+    pub drag_mode: i32 = -1
+    pub drag_slots: List<i32> = []
+}
+
+pub struct FurnaceSession {
+    pub player: u64
+    pub world: u64
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+// --- Live stack helpers --------------------------------------------------------------------------
+
+pub fn stack_is_empty(s: List<u8>) -> bool {
+    return s.len() < 8 or stack_count(s) <= 0
+}
+
+pub fn stack_item_id(s: List<u8>) -> u32 {
+    if s.len() < 8 { return 0 }
+    return u32_le(s, 0)
+}
+
+pub fn stack_count(s: List<u8>) -> i32 {
+    if s.len() < 8 { return 0 }
+    return i32.wrap(u32_le(s, 4))
+}
+
+pub fn stack_with_count(s: List<u8>, count: i32) -> List<u8> {
+    if s.len() < 8 or count <= 0 { return [] }
+    let clamped = if count > 99 { 99 } else { count }
+    var out = s.copy()
+    let c = u32.wrap(clamped)
+    out[4] = u8.wrap(c & 0xFFu32)
+    out[5] = u8.wrap((c >> 8) & 0xFFu32)
+    out[6] = u8.wrap((c >> 16) & 0xFFu32)
+    out[7] = u8.wrap((c >> 24) & 0xFFu32)
+    return out
+}
+
+/// True when `a` and `b` are non-empty stacks of the exact same item and components patch.
+pub fn stacks_same_type(a: List<u8>, b: List<u8>) -> bool {
+    if stack_is_empty(a) or stack_is_empty(b) { return false }
+    if stack_item_id(a) != stack_item_id(b) { return false }
+    if a.len() != b.len() { return false }
+    var i: usize = 8
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+/// Resolves an item stack's effective max stack size (components patch -> cached item default -> 64).
+pub fn stack_max_size(ctx: LiveCtx, cache: mut Map<u32, i32>, s: List<u8>) -> i32 {
+    if stack_is_empty(s) { return 64 }
+    if s.len() > 8 {
+        var at: usize = 8
+        if let ok(Tag.Compound(patch)) = decode_any(s, mut at) {
+            if let Tag.Int(n) = patch.find(String("minecraft:max_stack_size")) {
+                if n >= 1 and n <= 99 { return n }
+            }
+        }
+    }
+    let id = stack_item_id(s)
+    if let cached = cache.find(id) {
+        return cached
+    }
+    var max_sz = 64
+    if let ok(raw) = ctx.live_item(id) {
+        if not raw.is_empty() {
+            var at: usize = 0
+            if let ok(Tag.Compound(defaults)) = decode_any(raw, mut at) {
+                if let Tag.Int(n) = defaults.find(String("minecraft:max_stack_size")) {
+                    if n >= 1 and n <= 99 { max_sz = n }
+                }
+            }
+        }
+    }
+    cache.insert(id, max_sz)
+    return max_sz
+}
+
+pub fn encode_sized_stacks(stacks: List<List<u8>>) -> List<u8> {
+    var out = List<u8>()
+    for s in stacks {
+        put_u32_le(mut out, u32.wrap(s.len()))
+        out.extend(s)
+    }
+    return out
+}
+
+pub fn decode_sized_stacks(bytes: List<u8>, start: usize) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    var at = start
+    while at + 4 <= bytes.len() {
+        let len = usize(u32_le(bytes, at))
+        at += 4
+        if at + len > bytes.len() { break }
+        var item = List<u8>()
+        item.reserve(len)
+        for i in at..at + len {
+            item.push(bytes[i])
+        }
+        out.push(item)
+        at += len
+    }
+    return out
+}
+
+fn empty_list(n: usize) -> List<List<u8>> {
+    var out = List<List<u8>>()
+    for _ in 0..n { out.push([]) }
+    return out
+}
+
+fn read_player_main_36(ctx: LiveCtx, player: Player) -> List<List<u8>>? {
+    let ok(raw) = ctx.live_player_stacks(player) else return none
+    let parsed = decode_sized_stacks(raw, 0)
+    if parsed.len() != 41 { return none }
+    return some(parsed[0..36].copy())
+}
+
+// Each vanilla menu exposes the main inventory's 27 slots before the hotbar.
+fn inventory_slot(menu_slot: i32, first: i32) -> i32? {
+    if menu_slot < first or menu_slot >= first + 36 { return none }
+    return some((menu_slot - first + 9) % 36)
+}
+
+// Live writes take effect immediately. Undo earlier writes if the host rejects one.
+fn commit_player_slots(ctx: LiveCtx, player: Player, first: u32, before: List<List<u8>>, after: List<List<u8>>) -> bool {
+    for i in 0..before.len() {
+        if before[i] == after[i] { continue }
+        if let err(_) = ctx.live_player_stack_set(player, first + u32.wrap(i), after[i]) {
+            for j in 0..i {
+                if before[j] != after[j] {
+                    if let err(_) = ctx.live_player_stack_set(player, first + u32.wrap(j), before[j]) {}
+                }
+            }
+            return false
+        }
+    }
+    return true
+}
+
+fn drop_in_front(ctx: LiveCtx, player: Player, stack: List<u8>) {
+    if stack_is_empty(stack) { return }
+    let ok(lp) = ctx.live_player(player) else {
+        if let err(_) = ctx.live_player_give(player, stack, true) {}
+        return
+    }
+    let pos = Vec3 { x: lp.x, y: lp.eye_y - 0.3, z: lp.z }
+    let vel = Vec3 { x: 0.0, y: 0.1, z: 0.0 }
+    if let err(_) = ctx.live_item_spawn(World { raw: lp.world }, pos, vel, stack, 40) {
+        if let err(_) = ctx.live_player_give(player, stack, true) {}
+    }
+}
+
+/// Attempts to insert `stack` into `inv[0..36]` following `slot_order` (existing matching stacks first,
+/// then empty slots). Returns remaining unplaced stack (`[]` if fully inserted).
+fn insert_into_order(ctx: LiveCtx, cache: mut Map<u32, i32>, inv: mut List<List<u8>>, stack: List<u8>, slot_order: List<usize>) -> List<u8> {
+    if stack_is_empty(stack) { return [] }
+    var left = stack_count(stack)
+    let max_sz = stack_max_size(ctx, mut cache, stack)
+    // Pass 1: merge into existing partial stacks.
+    for idx in slot_order {
+        if left <= 0 { break }
+        if stacks_same_type(inv[idx], stack) {
+            let cur = stack_count(inv[idx])
+            if cur < max_sz {
+                let space = max_sz - cur
+                let add = if left < space { left } else { space }
+                inv[idx] = stack_with_count(inv[idx], cur + add)
+                left -= add
+            }
+        }
+    }
+    // Pass 2: place into empty slots.
+    for idx in slot_order {
+        if left <= 0 { break }
+        if stack_is_empty(inv[idx]) {
+            let add = if left < max_sz { left } else { max_sz }
+            inv[idx] = stack_with_count(stack, add)
+            left -= add
+        }
+    }
+    return if left > 0 { stack_with_count(stack, left) } else { [] }
+}
+
+fn can_fit_completely(ctx: LiveCtx, cache: mut Map<u32, i32>, inv: List<List<u8>>, stack: List<u8>, slot_order: List<usize>) -> bool {
+    if stack_is_empty(stack) { return true }
+    var left = stack_count(stack)
+    let max_sz = stack_max_size(ctx, mut cache, stack)
+    for idx in slot_order {
+        if left <= 0 { return true }
+        if stacks_same_type(inv[idx], stack) {
+            let cur = stack_count(inv[idx])
+            if cur < max_sz { left -= (max_sz - cur) }
+        } else if stack_is_empty(inv[idx]) {
+            left -= max_sz
+        }
+    }
+    return left <= 0
+}
+
+fn reverse_inv_order() -> List<usize> {
+    // Hotbar 8..0, then main 35..9 (matches CraftingMenu shift-click from result).
+    var out = List<usize>()
+    var i: i32 = 8
+    while i >= 0 { out.push(usize.wrap(i)); i -= 1 }
+    var j: i32 = 35
+    while j >= 9 { out.push(usize.wrap(j)); j -= 1 }
+    return out
+}
+
+fn forward_inv_order() -> List<usize> {
+    // Main 9..35, then hotbar 0..8.
+    var out = List<usize>()
+    for i in 9..36usize { out.push(i) }
+    for i in 0..9usize { out.push(i) }
+    return out
+}
+
+fn hotbar_only_order() -> List<usize> {
+    var out = List<usize>()
+    for i in 0..9usize { out.push(i) }
+    return out
+}
+
+fn main_only_order() -> List<usize> {
+    var out = List<usize>()
+    for i in 9..36usize { out.push(i) }
+    return out
+}
+
+// --- CraftingSession implementation --------------------------------------------------------------
+
+impl CraftingSession {
+    pub fn open(player: u64, world: u64, x: i32, y: i32, z: i32, window: i32) -> CraftingSession {
+        return CraftingSession {
+            player: player,
+            world: world,
+            x: x,
+            y: y,
+            z: z,
+            window: window,
+            grid: empty_list(9),
+            result: [],
+            remainders: empty_list(9),
+            carried: [],
+        }
+    }
+
+    pub fn still_valid(self, ctx: LiveCtx, table_state: u32) -> bool {
+        let ok(lp) = ctx.live_player(Player { raw: self.player }) else return false
+        if lp.world != self.world { return false }
+        let dx = lp.x - (f64(self.x) + 0.5)
+        let dy = lp.y - (f64(self.y) + 0.5)
+        let dz = lp.z - (f64(self.z) + 0.5)
+        let reach = lp.block_reach + 4.0
+        if dx * dx + dy * dy + dz * dz > reach * reach { return false }
+        let ok(state) = ctx.live_block_get(World { raw: self.world }, self.x, self.y, self.z) else return false
+        return state == table_state
+    }
+
+    pub fn recompute_craft(mut self, ctx: LiveCtx) {
+        let grid_bytes = encode_sized_stacks(self.grid)
+        match ctx.live_craft(World { raw: self.world }, 3, 3, grid_bytes) {
+            ok(raw) => {
+                if raw.len() < 4 {
+                    self.result = []
+                    self.remainders = empty_list(9)
+                    return
+                }
+                let name_len = usize(u32_le(raw, 0))
+                let after = 4 + name_len
+                if after > raw.len() {
+                    self.result = []
+                    self.remainders = empty_list(9)
+                    return
+                }
+                let stacks = decode_sized_stacks(raw, after)
+                if stacks.is_empty() {
+                    self.result = []
+                    self.remainders = empty_list(9)
+                    return
+                }
+                self.result = stacks[0].copy()
+                self.remainders = empty_list(9)
+                for i in 0..9usize {
+                    if i + 1 < stacks.len() {
+                        self.remainders[i] = stacks[i + 1].copy()
+                    }
+                }
+            },
+            err(_) => {
+                self.result = []
+                self.remainders = empty_list(9)
+            },
+        }
+    }
+
+    pub fn sync(self, ctx: LiveCtx) {
+        let p = Player { raw: self.player }
+        let inv = read_player_main_36(ctx, p) else return
+        var all = List<List<u8>>()
+        all.reserve(46)
+        all.push(self.result.copy())
+        for i in 0..9usize { all.push(self.grid[i].copy()) }
+        for i in 9..36usize { all.push(inv[i].copy()) }
+        for i in 0..9usize { all.push(inv[i].copy()) }
+        let encoded = encode_sized_stacks(all)
+        if let err(_) = ctx.live_menu_slots(p, encoded, self.carried) {}
+    }
+
+    pub fn close_and_return(mut self, ctx: LiveCtx) {
+        let p = Player { raw: self.player }
+        for i in 0..9usize {
+            if not stack_is_empty(self.grid[i]) {
+                if let err(_) = ctx.live_player_give(p, self.grid[i].copy(), true) {}
+                self.grid[i] = []
+            }
+        }
+        if not stack_is_empty(self.carried) {
+            if let err(_) = ctx.live_player_give(p, self.carried.copy(), true) {}
+            self.carried = []
+        }
+        self.result = []
+        self.remainders = empty_list(9)
+        self.drag_mode = -1
+        self.drag_slots.clear()
+    }
+
+    /// Consumes one craft from `self.grid` and applies `self.remainders`.
+    fn consume_one_craft(mut self, ctx: LiveCtx, cache: mut Map<u32, i32>, inv: mut List<List<u8>>) {
+        let order = forward_inv_order()
+        for i in 0..9usize {
+            let cur = self.grid[i].copy()
+            let rem = self.remainders[i].copy()
+            if not stack_is_empty(cur) {
+                let nc = stack_count(cur) - 1
+                self.grid[i] = if nc > 0 { stack_with_count(cur, nc) } else { [] }
+            }
+            if not stack_is_empty(rem) {
+                if stack_is_empty(self.grid[i]) {
+                    self.grid[i] = rem
+                } else if stacks_same_type(self.grid[i], rem) {
+                    let max_sz = stack_max_size(ctx, mut cache, self.grid[i])
+                    let total = stack_count(self.grid[i]) + stack_count(rem)
+                    if total <= max_sz {
+                        self.grid[i] = stack_with_count(self.grid[i], total)
+                    } else {
+                        self.grid[i] = stack_with_count(self.grid[i], max_sz)
+                        let overflow = stack_with_count(rem, total - max_sz)
+                        let unplaced = insert_into_order(ctx, mut cache, mut inv, overflow, order)
+                        if not stack_is_empty(unplaced) { drop_in_front(ctx, Player { raw: self.player }, unplaced) }
+                    }
+                } else {
+                    let unplaced = insert_into_order(ctx, mut cache, mut inv, rem, order)
+                    if not stack_is_empty(unplaced) { drop_in_front(ctx, Player { raw: self.player }, unplaced) }
+                }
+            }
+        }
+        self.recompute_craft(ctx)
+    }
+
+    fn get_slot(self, inv: List<List<u8>>, slot: i32) -> List<u8> {
+        if slot == 0 { return self.result.copy() }
+        if slot >= 1 and slot <= 9 { return self.grid[usize.wrap(slot - 1)].copy() }
+        if let inv_idx = inventory_slot(slot, 10) {
+            return inv[usize.wrap(inv_idx)].copy()
+        }
+        return []
+    }
+
+    fn set_slot(mut self, inv: mut List<List<u8>>, slot: i32, val: own List<u8>) {
+        if slot >= 1 and slot <= 9 {
+            self.grid[usize.wrap(slot - 1)] = val
+        } else if let inv_idx = inventory_slot(slot, 10) {
+            inv[usize.wrap(inv_idx)] = val
+        }
+    }
+
+    pub fn handle_click(mut self, ctx: LiveCtx, cache: mut Map<u32, i32>, slot: i32, button: i32, input: u32) {
+        let p = Player { raw: self.player }
+        let before_inv = read_player_main_36(ctx, p) else return
+        let old_grid = self.grid.copy()
+        let old_cursor = self.carried.copy()
+        var inv = before_inv.copy()
+
+        if input == LIVE_MENU_INPUT_QUICK_CRAFT {
+            self.handle_quick_craft(ctx, mut cache, mut inv, slot, button)
+        } else {
+            self.drag_mode = -1
+            self.drag_slots.clear()
+        }
+
+        if input == LIVE_MENU_INPUT_PICKUP {
+            if slot == -999 {
+                if not stack_is_empty(self.carried) {
+                    if button == 0 {
+                        drop_in_front(ctx, p, self.carried.copy())
+                        self.carried = []
+                    } else if button == 1 {
+                        drop_in_front(ctx, p, stack_with_count(self.carried, 1))
+                        self.carried = stack_with_count(self.carried, stack_count(self.carried) - 1)
+                    }
+                }
+            } else if slot == 0 {
+                if not stack_is_empty(self.result) {
+                    let r_count = stack_count(self.result)
+                    let max_sz = stack_max_size(ctx, mut cache, self.result)
+                    if stack_is_empty(self.carried) {
+                        self.carried = self.result.copy()
+                        self.consume_one_craft(ctx, mut cache, mut inv)
+                    } else if stacks_same_type(self.carried, self.result) and stack_count(self.carried) + r_count <= max_sz {
+                        self.carried = stack_with_count(self.carried, stack_count(self.carried) + r_count)
+                        self.consume_one_craft(ctx, mut cache, mut inv)
+                    }
+                }
+            } else if slot >= 1 and slot <= 45 {
+                let cur = self.get_slot(inv, slot)
+                if button == 0 {
+                    if stack_is_empty(self.carried) {
+                        if not stack_is_empty(cur) {
+                            self.carried = cur
+                            self.set_slot(mut inv, slot, [])
+                        }
+                    } else if stack_is_empty(cur) {
+                        let put = self.carried.copy()
+                        self.set_slot(mut inv, slot, put)
+                        self.carried = []
+                    } else if stacks_same_type(cur, self.carried) {
+                        let max_sz = stack_max_size(ctx, mut cache, cur)
+                        let space = max_sz - stack_count(cur)
+                        if space > 0 {
+                            let move_n = if stack_count(self.carried) < space { stack_count(self.carried) } else { space }
+                            self.set_slot(mut inv, slot, stack_with_count(cur, stack_count(cur) + move_n))
+                            self.carried = stack_with_count(self.carried, stack_count(self.carried) - move_n)
+                        }
+                    } else {
+                        let put = self.carried.copy()
+                        self.set_slot(mut inv, slot, put)
+                        self.carried = cur
+                    }
+                } else if button == 1 {
+                    if stack_is_empty(self.carried) {
+                        if not stack_is_empty(cur) {
+                            let cnt = stack_count(cur)
+                            let take = (cnt + 1) / 2
+                            self.carried = stack_with_count(cur, take)
+                            self.set_slot(mut inv, slot, stack_with_count(cur, cnt - take))
+                        }
+                    } else if stack_is_empty(cur) {
+                        let one = stack_with_count(self.carried, 1)
+                        self.set_slot(mut inv, slot, one)
+                        self.carried = stack_with_count(self.carried, stack_count(self.carried) - 1)
+                    } else if stacks_same_type(cur, self.carried) {
+                        let max_sz = stack_max_size(ctx, mut cache, cur)
+                        if stack_count(cur) < max_sz {
+                            self.set_slot(mut inv, slot, stack_with_count(cur, stack_count(cur) + 1))
+                            self.carried = stack_with_count(self.carried, stack_count(self.carried) - 1)
+                        }
+                    } else {
+                        let put = self.carried.copy()
+                        self.set_slot(mut inv, slot, put)
+                        self.carried = cur
+                    }
+                }
+            }
+        } else if input == LIVE_MENU_INPUT_QUICK_MOVE {
+            if slot == 0 {
+                let order = reverse_inv_order()
+                var crafted = 0
+                while crafted < 64 and not stack_is_empty(self.result) {
+                    if not can_fit_completely(ctx, mut cache, inv, self.result, order) { break }
+                    let unplaced = insert_into_order(ctx, mut cache, mut inv, self.result.copy(), order)
+                    if not stack_is_empty(unplaced) { break }
+                    self.consume_one_craft(ctx, mut cache, mut inv)
+                    crafted += 1
+                }
+            } else if slot >= 1 and slot <= 9 {
+                let cur = self.grid[usize.wrap(slot - 1)].copy()
+                if not stack_is_empty(cur) {
+                    let rem = insert_into_order(ctx, mut cache, mut inv, cur, forward_inv_order())
+                    self.grid[usize.wrap(slot - 1)] = rem
+                }
+            } else if slot >= 10 and slot <= 36 {
+                let cur = self.get_slot(inv, slot)
+                if not stack_is_empty(cur) {
+                    let rem = insert_into_order(ctx, mut cache, mut inv, cur, hotbar_only_order())
+                    self.set_slot(mut inv, slot, rem)
+                }
+            } else if slot >= 37 and slot <= 45 {
+                let cur = self.get_slot(inv, slot)
+                if not stack_is_empty(cur) {
+                    let rem = insert_into_order(ctx, mut cache, mut inv, cur, main_only_order())
+                    self.set_slot(mut inv, slot, rem)
+                }
+            }
+        } else if input == LIVE_MENU_INPUT_SWAP {
+            if button >= 0 and button < 9 {
+                let hb = usize.wrap(button)
+                if slot == 0 {
+                    if stack_is_empty(inv[hb]) and not stack_is_empty(self.result) {
+                        inv[hb] = self.result.copy()
+                        self.consume_one_craft(ctx, mut cache, mut inv)
+                    }
+                } else if slot >= 1 and slot <= 45 {
+                    let cur = self.get_slot(inv, slot)
+                    let hb_stack = inv[hb].copy()
+                    inv[hb] = cur
+                    self.set_slot(mut inv, slot, hb_stack)
+                }
+            } else if button == 40 {
+                // Offhand swap (slot 40 in live_player_stack).
+                let ok(offhand) = ctx.live_player_stack(p, 40) else return
+                if slot == 0 {
+                    if stack_is_empty(offhand) and not stack_is_empty(self.result) {
+                        if let err(_) = ctx.live_player_stack_set(p, 40, self.result.copy()) { return }
+                        self.consume_one_craft(ctx, mut cache, mut inv)
+                    }
+                } else if slot >= 1 and slot <= 45 {
+                    let cur = self.get_slot(inv, slot)
+                    if let err(_) = ctx.live_player_stack_set(p, 40, cur) { return }
+                    self.set_slot(mut inv, slot, offhand)
+                }
+            }
+        } else if input == LIVE_MENU_INPUT_CLONE {
+            let mode = match ctx.player_game_mode(p) { ok(m) => m, err(_) => 0 }
+            if mode == GAME_MODE_CREATIVE and stack_is_empty(self.carried) and slot >= 0 and slot <= 45 {
+                let cur = self.get_slot(inv, slot)
+                if not stack_is_empty(cur) {
+                    let max_sz = stack_max_size(ctx, mut cache, cur)
+                    self.carried = stack_with_count(cur, max_sz)
+                }
+            }
+        } else if input == LIVE_MENU_INPUT_THROW {
+            if stack_is_empty(self.carried) {
+                if slot == 0 and not stack_is_empty(self.result) {
+                    drop_in_front(ctx, p, self.result.copy())
+                    self.consume_one_craft(ctx, mut cache, mut inv)
+                } else if slot >= 1 and slot <= 45 {
+                    let cur = self.get_slot(inv, slot)
+                    if not stack_is_empty(cur) {
+                        if button == 1 {
+                            drop_in_front(ctx, p, cur)
+                            self.set_slot(mut inv, slot, [])
+                        } else {
+                            drop_in_front(ctx, p, stack_with_count(cur, 1))
+                            self.set_slot(mut inv, slot, stack_with_count(cur, stack_count(cur) - 1))
+                        }
+                    }
+                }
+            }
+        } else if input == LIVE_MENU_INPUT_PICKUP_ALL {
+            if not stack_is_empty(self.carried) {
+                let max_sz = stack_max_size(ctx, mut cache, self.carried)
+                var cur_cnt = stack_count(self.carried)
+                // Pass 1: partial stacks first, then pass 2: full stacks.
+                for full_pass in [false, true] {
+                    if cur_cnt >= max_sz { break }
+                    for s_idx in 1..46i32 {
+                        if cur_cnt >= max_sz { break }
+                        let st = self.get_slot(inv, s_idx)
+                        if not stacks_same_type(st, self.carried) { continue }
+                        let st_cnt = stack_count(st)
+                        let is_full = st_cnt >= max_sz
+                        if is_full != full_pass { continue }
+                        let need = max_sz - cur_cnt
+                        let take = if st_cnt < need { st_cnt } else { need }
+                        cur_cnt += take
+                        self.set_slot(mut inv, s_idx, stack_with_count(st, st_cnt - take))
+                    }
+                }
+                self.carried = stack_with_count(self.carried, cur_cnt)
+            }
+        }
+
+        if not commit_player_slots(ctx, p, 0, before_inv, inv) {
+            self.grid = old_grid
+            self.carried = old_cursor
+        }
+        self.recompute_craft(ctx)
+        self.sync(ctx)
+    }
+
+    fn handle_quick_craft(mut self, ctx: LiveCtx, cache: mut Map<u32, i32>, inv: mut List<List<u8>>, slot: i32, button: i32) {
+        let stage = button & 3
+        let mode = (button >> 2) & 3
+        if stage == 0 {
+            self.drag_mode = mode
+            self.drag_slots.clear()
+        } else if stage == 1 {
+            if self.drag_mode >= 0 and slot >= 1 and slot <= 45 and not stack_is_empty(self.carried) {
+                if not self.drag_slots.contains(slot) {
+                    let cur = self.get_slot(inv, slot)
+                    if stack_is_empty(cur) or stacks_same_type(cur, self.carried) {
+                        self.drag_slots.push(slot)
+                    }
+                }
+            }
+        } else if stage == 2 {
+            let n = i32.wrap(self.drag_slots.len())
+            if self.drag_mode >= 0 and n > 0 and not stack_is_empty(self.carried) {
+                let p = Player { raw: self.player }
+                let max_sz = stack_max_size(ctx, mut cache, self.carried)
+                var remaining = stack_count(self.carried)
+                let per_slot = if self.drag_mode == 0 {
+                    remaining / n
+                } else if self.drag_mode == 1 {
+                    1
+                } else {
+                    let gm = match ctx.player_game_mode(p) { ok(m) => m, err(_) => 0 }
+                    if gm == GAME_MODE_CREATIVE { max_sz } else { 0 }
+                }
+                if per_slot > 0 {
+                    for s_idx in self.drag_slots.copy() {
+                        let cur = self.get_slot(inv, s_idx)
+                        let cur_cnt = if stack_is_empty(cur) { 0 } else { stack_count(cur) }
+                        if not stack_is_empty(cur) and not stacks_same_type(cur, self.carried) { continue }
+                        let space = max_sz - cur_cnt
+                        if space <= 0 { continue }
+                        let want = if per_slot < space { per_slot } else { space }
+                        if self.drag_mode == 2 {
+                            let next_st = stack_with_count(self.carried, cur_cnt + want)
+                            self.set_slot(mut inv, s_idx, next_st)
+                        } else {
+                            let put = if want < remaining { want } else { remaining }
+                            if put > 0 {
+                                let next_st = stack_with_count(self.carried, cur_cnt + put)
+                                self.set_slot(mut inv, s_idx, next_st)
+                                remaining -= put
+                            }
+                        }
+                    }
+                    if self.drag_mode != 2 {
+                        self.carried = stack_with_count(self.carried, remaining)
+                    }
+                }
+            }
+            self.drag_mode = -1
+            self.drag_slots.clear()
+        }
+    }
+
+    /// Executes JEI's `BasicRecipeTransferHandlerServer.setItemsWithResult` against this 3x3 crafting table.
+    pub fn execute_transfer(
+        mut self,
+        ctx: LiveCtx,
+        cache: mut Map<u32, i32>,
+        ops: List<TransferOp>,
+        craft_slots: List<i32>,
+        inv_slots: List<i32>,
+        max_transfer: bool,
+        require_complete: bool,
+    ) -> bool {
+        let p = Player { raw: self.player }
+        let before_inv = read_player_main_36(ctx, p) else return false
+        var inv = before_inv.copy()
+        var grid = self.grid.copy()
+        if not run_generic_transfer(ctx, mut cache, ops, craft_slots, inv_slots, max_transfer,
+            require_complete, mut grid, 1, mut inv, 10) { return false }
+        if not commit_player_slots(ctx, p, 0, before_inv, inv) { return false }
+        self.grid = grid
+        self.recompute_craft(ctx)
+        self.sync(ctx)
+        return true
+    }
+}
+
+// InventoryMenu slots 1..4 are the server's command slots 500..503.
+// Calcite updates the recipe result when a personal crafting slot changes.
+pub fn execute_inventory_transfer(
+    p: Player, ctx: LiveCtx, cache: mut Map<u32, i32>, ops: List<TransferOp>,
+    craft_slots: List<i32>, inv_slots: List<i32>, max_transfer: bool, require_complete: bool,
+) -> bool {
+    let before_inv = read_player_main_36(ctx, p) else return false
+    var before_grid = List<List<u8>>()
+    for slot in 500..504u32 {
+        let ok(stack) = ctx.live_player_stack(p, slot) else return false
+        before_grid.push(stack)
+    }
+    var grid = before_grid.copy()
+    var inv = before_inv.copy()
+    if not run_generic_transfer(ctx, mut cache, ops, craft_slots, inv_slots, max_transfer,
+        require_complete, mut grid, 1, mut inv, 9) { return false }
+    if not commit_player_slots(ctx, p, 0, before_inv, inv) { return false }
+    if not commit_player_slots(ctx, p, 500, before_grid, grid) {
+        _ = commit_player_slots(ctx, p, 0, inv, before_inv)
+        return false
+    }
+    return true
+}
+
+/// Executes JEI Recipe Transfer for a vanilla Furnace / Blast Furnace / Smoker (3 container slots:
+/// 0 = input, 1 = fuel, 2 = output; menu slots 3..38 = player inventory).
+pub fn execute_furnace_transfer(
+    session: FurnaceSession,
+    ctx: LiveCtx,
+    cache: mut Map<u32, i32>,
+    ops: List<TransferOp>,
+    craft_slots: List<i32>,
+    inv_slots: List<i32>,
+    max_transfer: bool,
+    require_complete: bool,
+) -> bool {
+    let world = World { raw: session.world }
+    let p = Player { raw: session.player }
+    let ok(lp) = ctx.live_player(p) else return false
+    if lp.world != session.world { return false }
+    let ok(state) = ctx.live_block_get(world, session.x, session.y, session.z) else return false
+    let ok(name) = ctx.block_state_name(state) else return false
+    if not name.starts_with("minecraft:furnace") and not name.starts_with("minecraft:blast_furnace") and not name.starts_with("minecraft:smoker") { return false }
+    let ok(size) = ctx.live_container(world, session.x, session.y, session.z) else return false
+    if size != 3 { return false }
+    let ok(raw) = ctx.live_container_read(world, session.x, session.y, session.z) else return false
+    // Unlike live_player_stacks, the container read omits empty slots and prefixes
+    // each sized stack with its slot index. The output slot stays untouched.
+    var before_grid = empty_list(2)
+    var at = 0usize
+    while at < raw.len() {
+        if raw.len() - at < 8 { return false }
+        let slot = usize(u32_le(raw, at))
+        let len = usize(u32_le(raw, at + 4))
+        at += 8
+        if slot >= 3 or len > raw.len() - at { return false }
+        if slot < 2 { before_grid[slot] = raw[at..at + len].copy() }
+        at += len
+    }
+    let before_inv = read_player_main_36(ctx, p) else return false
+    var grid = before_grid.copy()
+    var inv = before_inv.copy()
+    if not run_generic_transfer(ctx, mut cache, ops, craft_slots, inv_slots, max_transfer,
+        require_complete, mut grid, 0, mut inv, 3) { return false }
+    for i in 0..2usize {
+        if before_grid[i] == grid[i] or stack_is_empty(grid[i]) { continue }
+        let ok(allowed) = ctx.live_container_may(world, session.x, session.y, session.z, u32.wrap(i), grid[i], 6, false) else return false
+        if not allowed { return false }
+    }
+    if not commit_player_slots(ctx, p, 0, before_inv, inv) { return false }
+    for i in 0..2usize {
+        if before_grid[i] == grid[i] { continue }
+        if let err(_) = ctx.live_container_set(world, session.x, session.y, session.z, u32.wrap(i), grid[i]) {
+            if i == 1 and before_grid[0] != grid[0] {
+                if let err(_) = ctx.live_container_set(world, session.x, session.y, session.z, 0, before_grid[0]) {}
+            }
+            _ = commit_player_slots(ctx, p, 0, inv, before_inv)
+            return false
+        }
+    }
+    return true
+}
+
+struct RequiredStep {
+    hint: i32
+    craft_idx: usize
+    template: List<u8>
+    per_set: i32
+}
+
+/// JEI transfer solver for the personal grid, crafting table and furnaces.
+/// Works purely on working copies (`grid` and `inv`) and only mutates them on success.
+fn run_generic_transfer(
+    ctx: LiveCtx,
+    cache: mut Map<u32, i32>,
+    ops: List<TransferOp>,
+    craft_slots: List<i32>,
+    inv_slots: List<i32>,
+    max_transfer: bool,
+    require_complete: bool,
+    grid: mut List<List<u8>>,
+    craft_base: i32,
+    inv: mut List<List<u8>>,
+    inventory_start: i32,
+) -> bool {
+    if ops.is_empty() or craft_slots.is_empty() or inv_slots.is_empty() { return false }
+    if craft_slots.len() > grid.len() or inv_slots.len() > 36 { return false }
+    for slot in craft_slots {
+        if slot < craft_base or slot >= craft_base + i32.wrap(grid.len()) { return false }
+    }
+    for slot in inv_slots {
+        if inventory_slot(slot, inventory_start) == none { return false }
+    }
+
+    // Resolve every hint before taking anything. A single destination can have
+    // several operations, but they must describe one stack of the same type.
+    var steps = List<RequiredStep>()
+    var required = List<i32>()
+    var limits = List<i32>()
+    for _ in 0..grid.len() {
+        required.push(0)
+        limits.push(0)
+    }
+    for op in ops {
+        if op.count < 1 or op.count > 99 or not craft_slots.contains(op.craft_slot) { return false }
+        if not inv_slots.contains(op.inv_slot) and not craft_slots.contains(op.inv_slot) { return false }
+        let tmpl = read_menu_slot(grid, craft_base, inv, inventory_start, op.inv_slot)
+        if stack_is_empty(tmpl) { return false }
+        let idx = usize.wrap(op.craft_slot - craft_base)
+        for step in steps {
+            if step.craft_idx == idx and not stacks_same_type(step.template, tmpl) { return false }
+        }
+        limits[idx] = stack_max_size(ctx, mut cache, tmpl)
+        required[idx] += op.count
+        if required[idx] > limits[idx] { return false }
+        steps.push(RequiredStep { craft_idx: idx, template: tmpl, per_set: op.count, hint: op.inv_slot })
+    }
+
+    var work_inv = inv.copy()
+    var work_grid = grid.copy()
+    var pool = craft_slots.copy()
+    pool.extend(inv_slots)
+    var placed = empty_list(grid.len())
+    var any_taken = false
+    // A single transfer must always be complete. Shift-click may allow partial
+    // sets and keeps filling other destinations once one can hold no more.
+    let complete = require_complete or not max_transfer
+    loop {
+        var next_inv = work_inv.copy()
+        var next_grid = work_grid.copy()
+        var next_placed = placed.copy()
+        var moved = false
+        var missing = false
+        for step in steps {
+            let idx = step.craft_idx
+            if stack_count(placed[idx]) + required[idx] > limits[idx] { continue }
+            // JEI prefers its source hint, then the grid and finally the inventory.
+            // A counted operation must come from a single sufficiently large stack.
+            var found = false
+            for i in 0..pool.len() + 1 {
+                let src = if i == 0 { step.hint } else { pool[i - 1] }
+                let cur = read_menu_slot(next_grid, craft_base, next_inv, inventory_start, src)
+                if stack_count(cur) < step.per_set or not stacks_same_type(cur, step.template) { continue }
+                let left = stack_with_count(cur, stack_count(cur) - step.per_set)
+                write_menu_slot(mut next_grid, craft_base, mut next_inv, inventory_start, src, left)
+                next_placed[idx] = stack_with_count(cur, stack_count(next_placed[idx]) + step.per_set)
+                found = true
+                moved = true
+                break
+            }
+            if not found and complete {
+                missing = true
+                break
+            }
+        }
+        if missing or not moved { break }
+        work_inv = next_inv
+        work_grid = next_grid
+        placed = next_placed
+        any_taken = true
+        if not max_transfer { break }
+    }
+    if not any_taken { return false }
+
+    // Stow any leftover items remaining in `craft_slots` back into `inv_slots`.
+    var inv_order = List<usize>()
+    for is in inv_slots {
+        let mapped = inventory_slot(is, inventory_start)
+        if let idx = mapped { inv_order.push(usize.wrap(idx)) }
+    }
+    for cs in craft_slots {
+        let c_idx = usize.wrap(cs - craft_base)
+        let leftover = work_grid[c_idx].copy()
+        if not stack_is_empty(leftover) {
+            let unplaced = insert_into_order(ctx, mut cache, mut work_inv, leftover, inv_order)
+            if not stack_is_empty(unplaced) {
+                // Inventory has no room to clear the existing crafting grid; abort safely.
+                return false
+            }
+            work_grid[c_idx] = []
+        }
+    }
+
+    // Place the collected recipe items into the crafting grid.
+    for i in 0..grid.len() {
+        if not stack_is_empty(placed[i]) {
+            work_grid[i] = placed[i].copy()
+        }
+    }
+
+    grid = work_grid
+    inv = work_inv
+    return true
+}
+
+fn read_menu_slot(grid: List<List<u8>>, craft_base: i32, inv: List<List<u8>>, inventory_start: i32, menu_slot: i32) -> List<u8> {
+    if menu_slot >= craft_base and menu_slot < craft_base + i32.wrap(grid.len()) {
+        return grid[usize.wrap(menu_slot - craft_base)].copy()
+    }
+    let mapped = inventory_slot(menu_slot, inventory_start)
+    if let idx = mapped {
+        return inv[usize.wrap(idx)].copy()
+    }
+    return []
+}
+
+fn write_menu_slot(grid: mut List<List<u8>>, craft_base: i32, inv: mut List<List<u8>>, inventory_start: i32, menu_slot: i32, stack: own List<u8>) {
+    if menu_slot >= craft_base and menu_slot < craft_base + i32.wrap(grid.len()) {
+        grid[usize.wrap(menu_slot - craft_base)] = stack
+        return
+    }
+    let mapped = inventory_slot(menu_slot, inventory_start)
+    if let idx = mapped {
+        inv[usize.wrap(idx)] = stack
+    }
+}

@@ -1,0 +1,6 @@
+id = "gravestone"
+name = "GraveStone Mod"
+version = "1.0.43"
+api_version = "1.26"
+capabilities = ["events", "world_write", "modded_clients", "registries", "persistence", "live", "data_folder"]
+data_folder = "GraveStone"

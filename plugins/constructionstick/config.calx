@@ -1,0 +1,254 @@
+/// Configuration for Construction Sticks 6.0.0 on Calcite 26.4.1.
+/// Reads `plugins/constructionstick/config.toml` and falls back to mod defaults.
+module config
+
+import calcite.{HANDLE_REGISTRY_ENTRY, LiveCtx, REGISTRY_BLOCK, RegistryEntry}
+import std.bytes.{u32_le}
+import std.toml.{Toml, parse as toml_parse}
+
+pub const DEFAULT_CONFIG_TOML: str = #"
+# Construction Sticks 6.0.0 configuration
+
+[wooden_stick]
+limit = 3
+durability = 59
+angel = 1
+destruction = 1
+upgradeable = true
+
+[copper_stick]
+limit = 9
+durability = 131
+angel = 2
+destruction = 3
+upgradeable = true
+
+[iron_stick]
+limit = 27
+durability = 250
+angel = 4
+destruction = 9
+upgradeable = true
+
+[diamond_stick]
+limit = 128
+durability = 1561
+angel = 8
+destruction = 25
+upgradeable = true
+
+[netherite_stick]
+limit = 1024
+durability = 2031
+angel = 16
+destruction = 81
+upgradeable = true
+
+[misc]
+max_range = 100
+undo_history = 3
+angel_falling = false
+similar_blocks = [
+    "minecraft:dirt;minecraft:grass_block;minecraft:coarse_dirt;minecraft:podzol;minecraft:mycelium;minecraft:farmland;minecraft:dirt_path;minecraft:rooted_dirt"
+]
+"#
+
+pub struct StickTierConfig {
+    pub limit: i32
+    pub durability: i32
+    pub angel: i32
+    pub destruction: i32
+    pub battery_usage: i32 = 10
+    pub upgradeable: bool = true
+}
+
+pub struct PluginConfig {
+    pub wooden: StickTierConfig
+    pub copper: StickTierConfig
+    pub iron: StickTierConfig
+    pub diamond: StickTierConfig
+    pub netherite: StickTierConfig
+    pub max_range: i32 = 100
+    pub undo_history: i32 = 3
+    pub angel_falling: bool = false
+    pub similar_groups: List<List<String>> = []
+    pub replaceable: Set<String> = Set<String>()
+    pub non_placable: Set<String> = Set<String>()
+    pub non_replaceable: Set<String> = Set<String>()
+}
+
+impl PluginConfig {
+    pub fn defaults() -> PluginConfig {
+        return PluginConfig {
+            wooden: StickTierConfig { limit: 3, durability: 59, angel: 1, destruction: 1, upgradeable: true },
+            copper: StickTierConfig { limit: 9, durability: 131, angel: 2, destruction: 3, upgradeable: true },
+            iron: StickTierConfig { limit: 27, durability: 250, angel: 4, destruction: 9, upgradeable: true },
+            diamond: StickTierConfig { limit: 128, durability: 1561, angel: 8, destruction: 25, upgradeable: true },
+            netherite: StickTierConfig { limit: 1024, durability: 2031, angel: 16, destruction: 81, upgradeable: true },
+            max_range: 100,
+            undo_history: 3,
+            angel_falling: false,
+            similar_groups: [[
+                String("minecraft:dirt"),
+                String("minecraft:grass_block"),
+                String("minecraft:coarse_dirt"),
+                String("minecraft:podzol"),
+                String("minecraft:mycelium"),
+                String("minecraft:farmland"),
+                String("minecraft:dirt_path"),
+                String("minecraft:rooted_dirt"),
+            ]],
+        }
+    }
+
+    pub fn from_toml(text: String) -> PluginConfig {
+        var cfg = PluginConfig.defaults()
+        if text.trim().is_empty() {
+            return cfg
+        }
+        let doc = match toml_parse(text) {
+            ok(d) => d,
+            err(_) => return cfg,
+        }
+        cfg.wooden = read_tier(doc, "wooden_stick", cfg.wooden)
+        cfg.copper = read_tier(doc, "copper_stick", cfg.copper)
+        cfg.iron = read_tier(doc, "iron_stick", cfg.iron)
+        cfg.diamond = read_tier(doc, "diamond_stick", cfg.diamond)
+        cfg.netherite = read_tier(doc, "netherite_stick", cfg.netherite)
+        if let misc = doc.get(String("misc")) {
+            if let Toml.Table(t) = misc {
+                cfg.max_range = read_int_any(t, ["max_range", "MaxRange"], cfg.max_range, 0, 512)
+                cfg.undo_history = read_int_any(t, ["undo_history", "UndoHistory"], cfg.undo_history, 0, 64)
+                cfg.angel_falling = read_bool_any(t, ["angel_falling", "AngelFalling"], cfg.angel_falling)
+                if let groups = read_similar_groups(t) {
+                    cfg.similar_groups = groups
+                }
+            }
+        }
+        return cfg
+    }
+
+    /// Re-read the active data packs on both start and reload.
+    pub fn load_tags(mut self, ctx: LiveCtx) {
+        self.replaceable = block_tag(ctx, "minecraft:replaceable")
+        self.non_placable = block_tag(ctx, "constructionstick:non_placable")
+        self.non_replaceable = block_tag(ctx, "constructionstick:non_replaceable")
+    }
+
+    pub fn tier_for(self, item_name: String) -> StickTierConfig? {
+        return match item_name {
+            "constructionstick:wooden_stick" => some(self.wooden),
+            "constructionstick:copper_stick" => some(self.copper),
+            "constructionstick:iron_stick" => some(self.iron),
+            "constructionstick:diamond_stick" => some(self.diamond),
+            "constructionstick:netherite_stick" => some(self.netherite),
+            _ => none,
+        }
+    }
+
+    /// True if `a` and `b` are in the same configured `similar_blocks` equivalence group.
+    pub fn are_similar(self, a: String, b: String) -> bool {
+        if a == b { return true }
+        for group in self.similar_groups {
+            var has_a = false
+            var has_b = false
+            for entry in group {
+                if entry == a { has_a = true }
+                if entry == b { has_b = true }
+            }
+            if has_a and has_b { return true }
+        }
+        return false
+    }
+
+    /// Returns all other block IDs that belong to any similar group containing `block_id`.
+    pub fn similar_peers(self, block_id: String) -> List<String> {
+        var out = List<String>()
+        for group in self.similar_groups {
+            var found = false
+            for entry in group {
+                if entry == block_id {
+                    found = true
+                    break
+                }
+            }
+            if found {
+                for entry in group {
+                    if entry != block_id and not out.contains(entry.copy()) {
+                        out.push(entry.copy())
+                    }
+                }
+            }
+        }
+        return out
+    }
+}
+
+fn read_tier(doc: Toml, section: str, fallback: StickTierConfig) -> StickTierConfig {
+    let val = doc.get(String(section)) else return fallback
+    let Toml.Table(t) = val else return fallback
+    return StickTierConfig {
+        limit: read_int_any(t, ["limit"], fallback.limit, 1, 4096),
+        durability: read_int_any(t, ["durability"], fallback.durability, 1, 100000),
+        angel: read_int_any(t, ["angel"], fallback.angel, 0, 64),
+        destruction: read_int_any(t, ["destruction"], fallback.destruction, 0, 512),
+        battery_usage: read_int_any(t, ["batteryUsage", "battery_usage"], fallback.battery_usage, 1, 1000000),
+        upgradeable: read_bool_any(t, ["upgradeable"], fallback.upgradeable),
+    }
+}
+
+fn read_int_any(t: LinkedMap<String, Toml>, keys: List<str>, fallback: i32, lo: i32, hi: i32) -> i32 {
+    for k in keys {
+        if let v = t.find(String(k)) {
+            if let n = v.as_i64() {
+                return i32.wrap(n.max(i64(lo)).min(i64(hi)))
+            }
+        }
+    }
+    return fallback
+}
+
+fn read_bool_any(t: LinkedMap<String, Toml>, keys: List<str>, fallback: bool) -> bool {
+    for k in keys {
+        if let v = t.find(String(k)) {
+            if let b = v.as_bool() {
+                return b
+            }
+        }
+    }
+    return fallback
+}
+
+fn read_similar_groups(t: LinkedMap<String, Toml>) -> List<List<String>>? {
+    let key = if t.contains(String("similar_blocks")) { "similar_blocks" } else { "SimilarBlocks" }
+    let Toml.Array(items) = t.find(String(key)) else return none
+    var groups = List<List<String>>()
+    for item in items {
+        let line = item.as_str() else continue
+        var group = List<String>()
+        for part in line.split(";") {
+            let trimmed = part.trim()
+            if not trimmed.is_empty() {
+                let normalized = if not trimmed.contains(":") { "minecraft:{trimmed}" } else { trimmed.copy() }
+                if not group.contains(normalized.copy()) {
+                    group.push(normalized)
+                }
+            }
+        }
+        if group.len() >= 2 {
+            groups.push(group)
+        }
+    }
+    return some(groups)
+}
+
+fn block_tag(ctx: LiveCtx, name: str) -> Set<String> {
+    var names = Set<String>()
+    let ok(ids) = ctx.live_tag(String("minecraft:block"), String(name)) else return names
+    let prefix = (u64(HANDLE_REGISTRY_ENTRY) << 56) | (u64(REGISTRY_BLOCK + 1) << 32)
+    for i in 0..ids.len() / 4 {
+        let entry = RegistryEntry { raw: prefix | u64(u32_le(ids, i * 4)) }
+        if let ok(id) = ctx.id_name(entry) { names.insert(id) }
+    }
+    return names
+}

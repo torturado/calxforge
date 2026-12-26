@@ -1,0 +1,320 @@
+/// Persistent KV storage and BlockEntity NBT helpers for SecurityCraft.
+/// All persistent data is stored in Calcite's `DATA_OWNER_GLOBAL` / `LIFETIME_SAVED` KV store,
+/// which the host writes via atomic replacement on save.
+module store
+
+import calcite.{
+    AbiError, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, BlockPos, DATA_OWNER_GLOBAL, LIFETIME_SAVED, LIFETIME_SESSION,
+}
+import calcite.abi
+import calcite.kit.{checked, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+/// Builds a stable, world-qualified block key: `<world>|<x>,<y>,<z>`.
+pub fn block_key(world_name: String, pos: BlockPos) -> String {
+    return "{world_name}|{pos.x},{pos.y},{pos.z}"
+}
+
+pub fn blk_record_name(bkey: String) -> String {
+    return "blk:{bkey}"
+}
+
+pub fn inv_record_name(bkey: String) -> String {
+    return "inv:{bkey}"
+}
+
+pub fn vmap_record_name(menu_key: i64) -> String {
+    return "vmap:{menu_key}"
+}
+
+pub fn last_target_name(uuid_str: String) -> String {
+    return "last:{uuid_str}"
+}
+
+/// Persistent metadata for an owned SecurityCraft block.
+pub struct BlockRecord {
+    pub owner_uuid: String = ""
+    pub owner_name: String = ""
+    pub block_id: String = ""
+    pub passcode_hash: String = ""
+    pub passcode_salt: String = ""
+    pub allowlist: List<String> = []
+    pub denylist: List<String> = []
+    pub affect_everyone_allow: bool = false
+    pub affect_everyone_deny: bool = false
+    pub options: LinkedMap<String, bool> = LinkedMap<String, bool>()
+}
+
+impl BlockRecord {
+    pub fn has_owner(self) -> bool {
+        return not self.owner_uuid.is_empty() or not self.owner_name.is_empty()
+    }
+
+    pub fn has_passcode(self) -> bool {
+        return not self.passcode_hash.is_empty()
+    }
+
+    pub fn is_owner(self, uuid_str: String, name: String) -> bool {
+        if not self.owner_uuid.is_empty() and self.owner_uuid != "ownerUUID" {
+            return self.owner_uuid.to_lower_root() == uuid_str.to_lower_root()
+        }
+        if not self.owner_name.is_empty() and self.owner_name != "owner" {
+            if self.owner_name.to_lower_root() == name.to_lower_root() {
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn is_allowed(self, uuid_str: String, name: String) -> bool {
+        if self.affect_everyone_allow { return true }
+        let lname = name.to_lower_root()
+        let luuid = uuid_str.to_lower_root()
+        for entry in self.allowlist {
+            let le = entry.to_lower_root()
+            if le == lname or le == luuid { return true }
+        }
+        return false
+    }
+
+    pub fn is_denied(self, uuid_str: String, name: String) -> bool {
+        if self.affect_everyone_deny { return true }
+        let lname = name.to_lower_root()
+        let luuid = uuid_str.to_lower_root()
+        for entry in self.denylist {
+            let le = entry.to_lower_root()
+            if le == lname or le == luuid { return true }
+        }
+        return false
+    }
+
+    pub fn add_allow(mut self, target: String) -> bool {
+        let lt = target.to_lower_root()
+        for e in self.allowlist {
+            if e.to_lower_root() == lt { return false }
+        }
+        self.allowlist.push(target.copy())
+        return true
+    }
+
+    pub fn remove_allow(mut self, target: String) -> bool {
+        let lt = target.to_lower_root()
+        var next = List<String>()
+        var removed = false
+        for e in self.allowlist {
+            if e.to_lower_root() == lt {
+                removed = true
+            } else {
+                next.push(e.copy())
+            }
+        }
+        self.allowlist = next
+        return removed
+    }
+
+    pub fn add_deny(mut self, target: String) -> bool {
+        let lt = target.to_lower_root()
+        for e in self.denylist {
+            if e.to_lower_root() == lt { return false }
+        }
+        self.denylist.push(target.copy())
+        return true
+    }
+
+    pub fn remove_deny(mut self, target: String) -> bool {
+        let lt = target.to_lower_root()
+        var next = List<String>()
+        var removed = false
+        for e in self.denylist {
+            if e.to_lower_root() == lt {
+                removed = true
+            } else {
+                next.push(e.copy())
+            }
+        }
+        self.denylist = next
+        return removed
+    }
+
+    pub fn to_nbt(self) -> Tag {
+        var m = LinkedMap<String, Tag>()
+        m.insert(String("owner_uuid"), Tag.String(self.owner_uuid.copy()))
+        m.insert(String("owner_name"), Tag.String(self.owner_name.copy()))
+        m.insert(String("block_id"), Tag.String(self.block_id.copy()))
+        m.insert(String("passcode_hash"), Tag.String(self.passcode_hash.copy()))
+        m.insert(String("passcode_salt"), Tag.String(self.passcode_salt.copy()))
+        var al = List<Tag>()
+        for s in self.allowlist { al.push(Tag.String(s.copy())) }
+        m.insert(String("allowlist"), Tag.List(al))
+        var dl = List<Tag>()
+        for s in self.denylist { dl.push(Tag.String(s.copy())) }
+        m.insert(String("denylist"), Tag.List(dl))
+        m.insert(String("affect_everyone_allow"), Tag.Byte(if self.affect_everyone_allow { 1i8 } else { 0i8 }))
+        m.insert(String("affect_everyone_deny"), Tag.Byte(if self.affect_everyone_deny { 1i8 } else { 0i8 }))
+        var opts = LinkedMap<String, Tag>()
+        for (k, v) in self.options {
+            opts.insert(k.copy(), Tag.Byte(if v { 1i8 } else { 0i8 }))
+        }
+        m.insert(String("options"), Tag.Compound(opts))
+        return Tag.Compound(m)
+    }
+
+    pub fn from_nbt(tag: Tag) -> BlockRecord? {
+        let Tag.Compound(m) = tag else return none
+        var rec = BlockRecord {}
+        if let Tag.String(s) = m.find(String("owner_uuid")) { rec.owner_uuid = s.copy() }
+        if let Tag.String(s) = m.find(String("owner_name")) { rec.owner_name = s.copy() }
+        if let Tag.String(s) = m.find(String("block_id")) { rec.block_id = s.copy() }
+        if let Tag.String(s) = m.find(String("passcode_hash")) { rec.passcode_hash = s.copy() }
+        if let Tag.String(s) = m.find(String("passcode_salt")) { rec.passcode_salt = s.copy() }
+        if let Tag.List(items) = m.find(String("allowlist")) {
+            for t in items {
+                if let Tag.String(s) = t { rec.allowlist.push(s.copy()) }
+            }
+        }
+        if let Tag.List(items) = m.find(String("denylist")) {
+            for t in items {
+                if let Tag.String(s) = t { rec.denylist.push(s.copy()) }
+            }
+        }
+        if let Tag.Byte(b) = m.find(String("affect_everyone_allow")) { rec.affect_everyone_allow = b != 0i8 }
+        if let Tag.Byte(b) = m.find(String("affect_everyone_deny")) { rec.affect_everyone_deny = b != 0i8 }
+        if let Tag.Compound(opts) = m.find(String("options")) {
+            for (k, v) in opts {
+                if let Tag.Byte(b) = v { rec.options.insert(k.copy(), b != 0i8) }
+            }
+        }
+        return some(rec)
+    }
+}
+
+/// Builds the SecurityCraft `Owner` BlockEntity NBT compound (`owner`, `ownerUUID`, `ownerValidated`).
+pub fn owner_be_nbt(rec: BlockRecord, fields: own LinkedMap<String, Tag>) -> List<u8> {
+    var m = fields
+    m.insert(String("owner"), Tag.String(rec.owner_name.copy()))
+    m.insert(String("ownerUUID"), Tag.String(rec.owner_uuid.copy()))
+    m.insert(String("ownerValidated"), Tag.Byte(1i8))
+    // The block entity is sent to clients. Keep the passcode verifier server-side.
+    return to_bytes(Tag.Compound(m))
+}
+
+// --- Low-level KV helpers usable from LiveCtx, RegionCtx, and GlobalCtx --------------------------
+
+fn kv_read(token: u64, lifetime: u32, name: String) -> Tag? ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.data_read(token, DATA_OWNER_GLOBAL, 0, lifetime, name, mut out))
+    if out.is_empty() { return none }
+    return some(try from_bytes(out))
+}
+
+fn kv_write(token: u64, lifetime: u32, name: String, tag: Tag) ! AbiError {
+    _ = try checked(abi.data_write(token, DATA_OWNER_GLOBAL, 0, lifetime, name, to_bytes(tag)))
+}
+
+fn kv_remove(token: u64, lifetime: u32, name: String) ! AbiError {
+    let status = abi.data_remove(token, DATA_OWNER_GLOBAL, 0, lifetime, name)
+    if status != STATUS_NOT_FOUND { _ = try checked(status) }
+}
+
+pub fn load_block_record(token: u64, bkey: String) -> BlockRecord? ! AbiError {
+    let tag = try kv_read(token, LIFETIME_SAVED, blk_record_name(bkey)) else return none
+    let rec = BlockRecord.from_nbt(tag) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return some(rec)
+}
+
+pub fn save_block_record(token: u64, bkey: String, rec: BlockRecord) ! AbiError {
+    try kv_write(token, LIFETIME_SAVED, blk_record_name(bkey), rec.to_nbt())
+}
+
+pub fn delete_block_record(token: u64, bkey: String) ! AbiError {
+    try kv_remove(token, LIFETIME_SAVED, blk_record_name(bkey))
+}
+
+/// Keep full item compounds, including component patches, with their original slot indices.
+pub fn load_container_items(token: u64, bkey: String) -> LinkedMap<u32, List<u8>> ! AbiError {
+    var out = LinkedMap<u32, List<u8>>()
+    let tag = try kv_read(token, LIFETIME_SAVED, inv_record_name(bkey)) else return out
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let Tag.Compound(m) = tag else fail bad
+    let Tag.List(entries) = m.find(String("slots")) else fail bad
+    for entry in entries {
+        let Tag.Compound(em) = entry else fail bad
+        let Tag.Int(slot) = em.find(String("slot")) else fail bad
+        if slot < 0 or slot >= 54 or out.contains(u32.wrap(slot)) { fail bad }
+        let item = em.find(String("item")) else fail bad
+        let Tag.Compound(_) = item else fail bad
+        out.insert(u32.wrap(slot), to_bytes(item))
+    }
+    return out
+}
+
+pub fn save_container_items(token: u64, bkey: String, slots: LinkedMap<u32, List<u8>>) ! AbiError {
+    var entries = List<Tag>()
+    for (slot, raw) in slots {
+        let item = try from_bytes(raw)
+        let Tag.Compound(_) = item else fail AbiError { code: STATUS_BAD_LAYOUT }
+        var entry = LinkedMap<String, Tag>()
+        entry.insert(String("slot"), Tag.Int(i32.wrap(slot)))
+        entry.insert(String("item"), item)
+        entries.push(Tag.Compound(entry))
+    }
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("slots"), Tag.List(entries))
+    try kv_write(token, LIFETIME_SAVED, inv_record_name(bkey), Tag.Compound(m))
+}
+
+pub fn delete_container_items(token: u64, bkey: String) ! AbiError {
+    try kv_remove(token, LIFETIME_SAVED, inv_record_name(bkey))
+}
+
+// A tracked view is a snapshot. Only one may own the contents until close or rejection.
+pub fn container_busy(token: u64, bkey: String) -> bool ! AbiError {
+    return (try kv_read(token, LIFETIME_SESSION, "open:{bkey}")) != none
+}
+
+pub fn track_container(token: u64, view: i64, bkey: String) ! AbiError {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("bkey"), Tag.String(bkey.copy()))
+    m.insert(String("view"), Tag.Long(view))
+    try kv_write(token, LIFETIME_SESSION, vmap_record_name(view), Tag.Compound(m.copy()))
+    try kv_write(token, LIFETIME_SESSION, "open:{bkey}", Tag.Compound(m))
+}
+
+pub fn tracked_container(token: u64, view: i64) -> String? ! AbiError {
+    let Tag.Compound(m) = try kv_read(token, LIFETIME_SESSION, vmap_record_name(view)) else return none
+    let Tag.String(key) = m.find(String("bkey")) else return none
+    let Tag.Compound(lock) = try kv_read(token, LIFETIME_SESSION, "open:{key}") else return none
+    let Tag.Long(current) = lock.find(String("view")) else return none
+    if current != view { return none }
+    return some(key.copy())
+}
+
+pub fn release_container(token: u64, view: i64, bkey: String) ! AbiError {
+    try kv_remove(token, LIFETIME_SESSION, vmap_record_name(view))
+    try kv_remove(token, LIFETIME_SESSION, "open:{bkey}")
+}
+
+/// Persists a player's last-interacted ownable block in session storage for `/sc` commands.
+pub struct LastTarget {
+    pub world_name: String
+    pub pos: BlockPos
+}
+
+pub fn save_last_target(token: u64, uuid_str: String, world_name: String, pos: BlockPos) ! AbiError {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("world"), Tag.String(world_name.copy()))
+    m.insert(String("x"), Tag.Int(pos.x))
+    m.insert(String("y"), Tag.Int(pos.y))
+    m.insert(String("z"), Tag.Int(pos.z))
+    try kv_write(token, LIFETIME_SESSION, last_target_name(uuid_str), Tag.Compound(m))
+}
+
+pub fn load_last_target(token: u64, uuid_str: String) -> LastTarget? ! AbiError {
+    let tag = try kv_read(token, LIFETIME_SESSION, last_target_name(uuid_str)) else return none
+    let Tag.Compound(m) = tag else return none
+    let Tag.String(w) = m.find(String("world")) else return none
+    let Tag.Int(x) = m.find(String("x")) else return none
+    let Tag.Int(y) = m.find(String("y")) else return none
+    let Tag.Int(z) = m.find(String("z")) else return none
+    return some(LastTarget { world_name: w.copy(), pos: BlockPos { x: x, y: y, z: z } })
+}

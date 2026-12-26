@@ -1,0 +1,619 @@
+/// Just Enough Items (JEI 32.5.0.18) server-side plugin for Calcite 26.4.1 (NeoForge 26.4.1 clients).
+///
+/// Implements:
+/// - `neoforge:recipe_content` (Play S2C): sends full vanilla + modded recipe sync blob on join.
+/// - `jei:request_cheat_permission` (C2S) -> `jei:cheat_permission` (S2C) using `plugins/jei/config.toml`,
+///   player op level, game mode, and give command permission; also pushes JEI server permissions to
+///   `mezz_config`'s `config_sync` service so `mezz_config:server_config_sync` stays in sync.
+/// - `jei:give_item_stack` (C2S): `ItemStack.STREAM_CODEC` + `GiveMode` (`0=INVENTORY`, `1=MOUSE_PICKUP`).
+/// - `jei:set_hotbar_item_stack` (C2S): `ItemStack.STREAM_CODEC` + `VarInt hotbarSlot` (0..8).
+/// - `jei:delete_player_item` (C2S): `ItemStack.STREAM_CODEC` -> clears the matching carried stack.
+/// - `jei:recipe_transfer_with_result`, `jei:recipe_transfer_counted_with_result`,
+///   `jei:recipe_transfer`, `jei:recipe_transfer_counted` (C2S) -> `jei:recipe_transfer_result` (S2C),
+///   for the personal crafting grid, crafting tables and furnaces.
+module plugin
+
+import calcite.{
+    AbiError, BlockUseCall, CALL_KIND_EVENT, CALL_KIND_LIVE, EVENT_CONTAINER_CLOSE,
+    EVENT_CONTAINER_OPEN, GAME_MODE_CREATIVE, GAME_MODE_SPECTATOR, GlobalCtx,
+    LIVE_CALL_MENU_CLICK, LIVE_CALL_MENU_CLOSE, LIVE_CALL_PAYLOAD,
+    LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_RELOAD,
+    LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_USE_BLOCK, LOG_LEVEL_INFO,
+    LOG_LEVEL_WARN, LiveCtx, LiveMenuCall, PERMISSION_DEFAULT_OP_LEVEL_2,
+    PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, Player, RegionCtx, REGISTRY_MENU, REGISTRY_SOUND_EVENT,
+    RegistryEntry, STATUS_DENIED, Vec3,
+}
+import calcite.abi
+import calcite.kit.{Event}
+import common.{WireReader, WireWriter}
+import crafting.{
+    CraftingSession, FurnaceSession, TransferOp, execute_furnace_transfer, execute_inventory_transfer,
+    stack_count, stack_is_empty, stack_item_id, stack_max_size,
+    stack_with_count, stacks_same_type,
+}
+import recipe_data.{RECIPE_CONTENT}
+import std.bytes.{u32_le, u64_le}
+import std.nbt.{Tag, encode_any}
+import std.toml.{Toml, parse as toml_parse}
+
+const CH_RECIPE_CONTENT: str = "neoforge:recipe_content"
+const CH_CHEAT_PERMISSION: str = "jei:cheat_permission"
+const CH_RECIPE_TRANSFER_RESULT: str = "jei:recipe_transfer_result"
+const CH_REQUEST_CHEAT_PERMISSION: str = "jei:request_cheat_permission"
+const CH_GIVE_ITEM_STACK: str = "jei:give_item_stack"
+const CH_SET_HOTBAR_ITEM_STACK: str = "jei:set_hotbar_item_stack"
+const CH_DELETE_PLAYER_ITEM: str = "jei:delete_player_item"
+const CH_RECIPE_TRANSFER_WITH_RESULT: str = "jei:recipe_transfer_with_result"
+const CH_RECIPE_TRANSFER_COUNTED_WITH_RESULT: str = "jei:recipe_transfer_counted_with_result"
+const CH_RECIPE_TRANSFER: str = "jei:recipe_transfer"
+const CH_RECIPE_TRANSFER_COUNTED: str = "jei:recipe_transfer_counted"
+
+const DEFAULT_CONFIG: str = "# Just Enough Items (JEI) server configuration\noperator_level = 2\nenableCheatModeForOp = true\nenableCheatModeForCreative = true\nenableCheatModeForGive = false\n"
+
+struct JeiConfig {
+    operator_level: i32 = 2
+    enable_cheat_mode_for_op: bool = true
+    enable_cheat_mode_for_creative: bool = true
+    enable_cheat_mode_for_give: bool = false
+}
+
+struct JeiState {
+    initialized: bool = false
+    config: JeiConfig = JeiConfig {}
+    recipe_blob: List<u8> = []
+    crafting_table_state: u32 = 0
+    has_crafting_state: bool = false
+    crafting_menu: u64 = 0
+    pickup_sound: u64 = 0
+    max_stack_cache: Map<u32, i32> = Map<u32, i32>()
+    crafting_sessions: Map<u64, CraftingSession> = Map<u64, CraftingSession>()
+    furnace_sessions: Map<u64, FurnaceSession> = Map<u64, FurnaceSession>()
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    return match register(ctx) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    if let err(_) = ctx.config_write_default(String(DEFAULT_CONFIG)) {}
+    _ = try ctx.event_subscribe(EVENT_CONTAINER_OPEN, PRIORITY_OBSERVE)
+    _ = try ctx.event_subscribe(EVENT_CONTAINER_CLOSE, PRIORITY_OBSERVE)
+    let play = 1u32 << PROTOCOL_STATE_PLAY
+    try ctx.channel_register(String(CH_RECIPE_CONTENT), play)
+    try ctx.channel_register(String(CH_CHEAT_PERMISSION), play)
+    try ctx.channel_register(String(CH_RECIPE_TRANSFER_RESULT), play)
+    try ctx.channel_register(String(CH_REQUEST_CHEAT_PERMISSION), play)
+    try ctx.channel_register(String(CH_GIVE_ITEM_STACK), play)
+    try ctx.channel_register(String(CH_SET_HOTBAR_ITEM_STACK), play)
+    try ctx.channel_register(String(CH_DELETE_PLAYER_ITEM), play)
+    try ctx.channel_register(String(CH_RECIPE_TRANSFER_WITH_RESULT), play)
+    try ctx.channel_register(String(CH_RECIPE_TRANSFER_COUNTED_WITH_RESULT), play)
+    try ctx.channel_register(String(CH_RECIPE_TRANSFER), play)
+    try ctx.channel_register(String(CH_RECIPE_TRANSFER_COUNTED), play)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return JeiState {}
+}
+
+impl abi.LiveInstance for JeiState {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        if kind == CALL_KIND_EVENT {
+            let id = u32.wrap(target)
+            let ok(event) = Event.read(id, input) else return 0
+            let player = event.player("player") else return 0
+            _ = self.furnace_sessions.remove(player.raw)
+            if id == EVENT_CONTAINER_OPEN {
+                let rc = RegionCtx { token: ctx }
+                let ok(cancelled) = rc.event_cancelled() else return 0
+                if cancelled { return 0 }
+                let Tag.IntArray(pos) = event.fields.find(String("pos")) else return 0
+                if pos.len() != 3 { return 0 }
+                let ok(location) = rc.player_location(player) else return 0
+                self.furnace_sessions.insert(player.raw, FurnaceSession {
+                    player: player.raw, world: location.world, x: pos[0], y: pos[1], z: pos[2],
+                })
+            }
+            return 0
+        }
+        if kind != CALL_KIND_LIVE {
+            return 0
+        }
+        let c = LiveCtx { token: ctx }
+        if target == u64(LIVE_CALL_START) {
+            self.initialize(c)
+        } else if target == u64(LIVE_CALL_RELOAD) {
+            self.load_config(c)
+            self.push_config_to_mezz_config(c)
+            self.max_stack_cache.clear()
+        } else if target == u64(LIVE_CALL_STOP) {
+            self.close_all_sessions(c)
+        } else if target == u64(LIVE_CALL_PLAYER_JOIN) {
+            if not self.initialized { self.initialize(c) }
+            if input.len() >= 8 {
+                let player = Player { raw: u64_le(input, 0) }
+                self.send_recipe_content(c, player)
+            }
+        } else if target == u64(LIVE_CALL_PLAYER_LEAVE) {
+            if input.len() >= 8 {
+                let raw = u64_le(input, 0)
+                self.close_player_session(c, raw)
+                _ = self.furnace_sessions.remove(raw)
+            }
+        } else if target == u64(LIVE_CALL_USE_BLOCK) {
+            if not self.initialized { self.initialize(c) }
+            if self.handle_use_block(c, input) {
+                _ = abi.invocation_output(ctx, [1u8])
+            } else {
+                _ = abi.invocation_output(ctx, [0u8])
+            }
+        } else if target == u64(LIVE_CALL_MENU_CLICK) {
+            if let click = LiveMenuCall.decode(input) {
+                self.handle_menu_click(c, click)
+            }
+        } else if target == u64(LIVE_CALL_MENU_CLOSE) {
+            if let close = LiveMenuCall.decode(input) {
+                if let active = self.crafting_sessions.find(close.player) {
+                    if active.window != i32.wrap(close.window) { return 0 }
+                }
+                self.close_player_session(c, close.player)
+            }
+        } else if target == u64(LIVE_CALL_PAYLOAD) {
+            if not self.initialized { self.initialize(c) }
+            self.handle_payload(c, input)
+        }
+        return 0
+    }
+}
+
+impl JeiState {
+    fn initialize(mut self, ctx: LiveCtx) {
+        self.initialized = true
+        if self.recipe_blob.is_empty() {
+            self.recipe_blob.reserve(RECIPE_CONTENT.len())
+            for b in RECIPE_CONTENT {
+                self.recipe_blob.push(b)
+            }
+        }
+        if let ok(st) = ctx.block_state_resolve(String("minecraft:crafting_table")) {
+            self.crafting_table_state = st
+            self.has_crafting_state = true
+        }
+        if let ok(m) = ctx.id_resolve(REGISTRY_MENU, String("minecraft:crafting")) {
+            self.crafting_menu = m.raw
+        }
+        if let ok(s) = ctx.id_resolve(REGISTRY_SOUND_EVENT, String("minecraft:entity.item.pickup")) {
+            self.pickup_sound = s.raw
+        }
+        self.load_config(ctx)
+        self.push_config_to_mezz_config(ctx)
+        if let err(_) = ctx.log(
+            LOG_LEVEL_INFO,
+            "JEI 32.5.0 ready (recipe_content={self.recipe_blob.len()} bytes, op_level={self.config.operator_level}, op={self.config.enable_cheat_mode_for_op}, creative={self.config.enable_cheat_mode_for_creative}, give={self.config.enable_cheat_mode_for_give})",
+        ) {}
+    }
+
+    fn load_config(mut self, ctx: LiveCtx) {
+        var cfg = JeiConfig {}
+        if let ok(text) = ctx.config_read() {
+            if let ok(Toml.Table(root)) = toml_parse(text) {
+                if let Toml.Int(lvl) = root.find(String("operator_level")) {
+                    if lvl >= 1 and lvl <= 4 { cfg.operator_level = i32.wrap(lvl) }
+                }
+                if let Toml.Bool(v) = root.find(String("enableCheatModeForOp")) { cfg.enable_cheat_mode_for_op = v }
+                if let Toml.Bool(v) = root.find(String("enableCheatModeForCreative")) { cfg.enable_cheat_mode_for_creative = v }
+                if let Toml.Bool(v) = root.find(String("enableCheatModeForGive")) { cfg.enable_cheat_mode_for_give = v }
+                if let Toml.Table(perms) = root.find(String("permissions")) {
+                    if let Toml.Bool(v) = perms.find(String("enableCheatModeForOp")) { cfg.enable_cheat_mode_for_op = v }
+                    if let Toml.Bool(v) = perms.find(String("enableCheatModeForCreative")) { cfg.enable_cheat_mode_for_creative = v }
+                    if let Toml.Bool(v) = perms.find(String("enableCheatModeForGive")) { cfg.enable_cheat_mode_for_give = v }
+                }
+            }
+        }
+        self.config = cfg
+    }
+
+    fn push_config_to_mezz_config(self, ctx: LiveCtx) {
+        let svc = match ctx.service_lookup(String("mezz_config"), String("config_sync"), String("^1.0")) {
+            ok(s) => s,
+            err(_) => return,
+        }
+        var w = WireWriter.new()
+        w.string(String("jei"))
+        w.string(String("jei-server.ini"))
+        w.varint(3)
+        w.string(String("permissions"))
+        w.string(String("enableCheatModeForOp"))
+        w.string(bool_str(self.config.enable_cheat_mode_for_op))
+        w.string(String("permissions"))
+        w.string(String("enableCheatModeForCreative"))
+        w.string(bool_str(self.config.enable_cheat_mode_for_creative))
+        w.string(String("permissions"))
+        w.string(String("enableCheatModeForGive"))
+        w.string(bool_str(self.config.enable_cheat_mode_for_give))
+        if let err(e) = ctx.service_call(svc, 0, w.buf) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "JEI could not sync permissions with MezzConfig: {e}") {}
+        }
+    }
+
+    fn send_recipe_content(self, ctx: LiveCtx, player: Player) {
+        if self.recipe_blob.is_empty() { return }
+        let conn = match ctx.player_connection(player) {
+            ok(c) => c,
+            err(_) => return,
+        }
+        if let err(e) = ctx.custom_payload_send(conn, String(CH_RECIPE_CONTENT), self.recipe_blob.copy()) {
+            if e.code != STATUS_DENIED {
+                if let err(_) = ctx.log(LOG_LEVEL_WARN, "JEI failed to send neoforge:recipe_content: {e}") {}
+            }
+        }
+    }
+
+    // --- Block interaction & Crafting Table live menu --------------------------------------------
+
+    fn handle_use_block(mut self, ctx: LiveCtx, input: List<u8>) -> bool {
+        let use = BlockUseCall.decode(input) else return false
+        // Sneaking with an item in hand places/uses the held item instead of opening the block.
+        let sneaking = (use.flags & 1u32) != 0
+        let has_item = (use.flags & 2u32) != 0
+        if sneaking and has_item { return false }
+        if use.hand != 0 { return false }
+
+        if not self.has_crafting_state or use.state != self.crafting_table_state or self.crafting_menu == 0 {
+            return false
+        }
+
+        // Open a live `minecraft:crafting` menu so JEI Recipe Transfer has full read/write grid access.
+        self.close_player_session(ctx, use.player)
+        _ = self.furnace_sessions.remove(use.player)
+        let title = make_translate_nbt("container.crafting")
+        let player = Player { raw: use.player }
+        let window = match ctx.live_menu_open(player, RegistryEntry { raw: self.crafting_menu }, title) {
+            ok(w) => w,
+            err(_) => return false,
+        }
+        let session = CraftingSession.open(use.player, use.world, use.x, use.y, use.z, window)
+        session.sync(ctx)
+        self.crafting_sessions.insert(use.player, session)
+        return true
+    }
+
+    fn handle_menu_click(mut self, ctx: LiveCtx, click: LiveMenuCall) {
+        let found = self.crafting_sessions.remove(click.player) else return
+        var session = found
+        if not session.still_valid(ctx, self.crafting_table_state) {
+            session.close_and_return(ctx)
+            if let err(_) = ctx.live_menu_close(Player { raw: click.player }) {}
+            return
+        }
+        if session.window == i32.wrap(click.window) {
+            session.handle_click(ctx, mut self.max_stack_cache, click.slot, click.button, click.input)
+        }
+        self.crafting_sessions.insert(click.player, session)
+    }
+
+    fn close_player_session(mut self, ctx: LiveCtx, player_raw: u64) {
+        if let found = self.crafting_sessions.remove(player_raw) {
+            var session = found
+            session.close_and_return(ctx)
+        }
+    }
+
+    fn close_all_sessions(mut self, ctx: LiveCtx) {
+        var keys = List<u64>()
+        for (k, _) in self.crafting_sessions { keys.push(k) }
+        for k in keys {
+            self.close_player_session(ctx, k)
+        }
+        self.furnace_sessions.clear()
+    }
+
+    // --- Cheat permissions -----------------------------------------------------------------------
+
+    fn has_cheat_permission(self, ctx: LiveCtx, player: Player) -> bool {
+        if self.config.enable_cheat_mode_for_creative {
+            if let ok(mode) = ctx.player_game_mode(player) {
+                if mode == GAME_MODE_CREATIVE { return true }
+            }
+        }
+        if self.config.enable_cheat_mode_for_op {
+            if let ok(uuid) = ctx.player_uuid(player) {
+                if let ok(op) = ctx.player_op_level(uuid) {
+                    if op >= self.config.operator_level { return true }
+                }
+            }
+        }
+        if self.config.enable_cheat_mode_for_give {
+            if let ok(allowed) = ctx.permission_check_default(player, String("minecraft.command.give"), PERMISSION_DEFAULT_OP_LEVEL_2) {
+                if allowed { return true }
+            }
+        }
+        return false
+    }
+
+    fn send_cheat_permission(self, ctx: LiveCtx, player: Player, allowed: bool) {
+        let conn = match ctx.player_connection(player) {
+            ok(c) => c,
+            err(_) => return,
+        }
+        var methods = List<String>()
+        if self.config.enable_cheat_mode_for_op {
+            methods.push(String("jei.chat.error.no.cheat.permission.op"))
+        }
+        if self.config.enable_cheat_mode_for_creative {
+            methods.push(String("jei.chat.error.no.cheat.permission.creative"))
+        }
+        if self.config.enable_cheat_mode_for_give {
+            methods.push(String("jei.chat.error.no.cheat.permission.give"))
+        }
+        // `PacketCheatPermission.STREAM_CODEC`: BOOL + List<STRING_UTF8>
+        var w = WireWriter.new()
+        w.bool(allowed)
+        w.varint(i32.wrap(methods.len()))
+        for m in methods {
+            w.string(m)
+        }
+        if let err(_) = ctx.custom_payload_send(conn, String(CH_CHEAT_PERMISSION), w.buf) {}
+    }
+
+    fn play_pickup_sound(self, ctx: LiveCtx, player: Player) {
+        if self.pickup_sound == 0 { return }
+        if let ok(lp) = ctx.live_player(player) {
+            let at = Vec3 { x: lp.x, y: lp.y, z: lp.z }
+            if let err(_) = ctx.player_play_sound(player, RegistryEntry { raw: self.pickup_sound }, at, 0.2f32, 1.5f32) {}
+        }
+    }
+
+    // --- C2S Custom Payload Dispatcher -----------------------------------------------------------
+
+    fn handle_payload(mut self, ctx: LiveCtx, input: List<u8>) {
+        // LIVE_CALL_PAYLOAD input layout: u64_le player, u32_le channel_len, channel_bytes, payload_bytes
+        if input.len() < 12 { return }
+        let player_raw = u64_le(input, 0)
+        let ch_len = usize(u32_le(input, 8))
+        if 12 + ch_len > input.len() { return }
+        let channel = String.from_utf8(input[12..12 + ch_len]) else return
+        let payload = input[12 + ch_len..].copy()
+        let player = Player { raw: player_raw }
+
+        if channel == CH_REQUEST_CHEAT_PERMISSION and payload.is_empty() {
+            let allowed = self.has_cheat_permission(ctx, player)
+            self.send_cheat_permission(ctx, player, allowed)
+        } else if channel == CH_GIVE_ITEM_STACK {
+            self.handle_give_item_stack(ctx, player, payload)
+        } else if channel == CH_SET_HOTBAR_ITEM_STACK {
+            self.handle_set_hotbar_item_stack(ctx, player, payload)
+        } else if channel == CH_DELETE_PLAYER_ITEM {
+            self.handle_delete_player_item(ctx, player, payload)
+        } else if channel == CH_RECIPE_TRANSFER_WITH_RESULT {
+            self.handle_recipe_transfer(ctx, player, payload, false, true)
+        } else if channel == CH_RECIPE_TRANSFER_COUNTED_WITH_RESULT {
+            self.handle_recipe_transfer(ctx, player, payload, true, true)
+        } else if channel == CH_RECIPE_TRANSFER {
+            self.handle_recipe_transfer(ctx, player, payload, false, false)
+        } else if channel == CH_RECIPE_TRANSFER_COUNTED {
+            self.handle_recipe_transfer(ctx, player, payload, true, false)
+        }
+    }
+
+    /// `jei:give_item_stack` (C2S): `ItemStack.STREAM_CODEC` + `VarInt GiveMode` (0=INVENTORY, 1=MOUSE_PICKUP)
+    fn handle_give_item_stack(mut self, ctx: LiveCtx, player: Player, payload: List<u8>) {
+        if not self.has_cheat_permission(ctx, player) {
+            self.send_cheat_permission(ctx, player, false)
+            return
+        }
+        let (stack, give_mode) = decode_cheat_stack(ctx, payload, true) else return
+        if give_mode != 0 and give_mode != 1 { return }
+
+        if give_mode == 1 {
+            let carried = self.cursor(ctx, player) else return
+            let max_size = stack_max_size(ctx, mut self.max_stack_cache, stack)
+            var count = stack_count(stack)
+            if stacks_same_type(carried, stack) { count += stack_count(carried) }
+            let next = stack_with_count(stack, count.min(max_size))
+            if self.set_cursor(ctx, player, next) { self.play_pickup_sound(ctx, player) }
+            return
+        }
+
+        if let err(_) = ctx.live_player_give(player, stack, true) { return }
+        self.play_pickup_sound(ctx, player)
+        if let found = self.crafting_sessions.find(player.raw) {
+            found.sync(ctx)
+        }
+    }
+
+    /// `jei:set_hotbar_item_stack` (C2S): `ItemStack.STREAM_CODEC` + `VarInt hotbarSlot` (0..8)
+    fn handle_set_hotbar_item_stack(self, ctx: LiveCtx, player: Player, payload: List<u8>) {
+        if not self.has_cheat_permission(ctx, player) {
+            self.send_cheat_permission(ctx, player, false)
+            return
+        }
+        let (stack, hotbar_slot) = decode_cheat_stack(ctx, payload, true) else return
+        if hotbar_slot < 0 or hotbar_slot >= 9 { return }
+
+        if let err(_) = ctx.live_player_stack_set(player, u32.wrap(hotbar_slot), stack) { return }
+        self.play_pickup_sound(ctx, player)
+        if let found = self.crafting_sessions.find(player.raw) {
+            found.sync(ctx)
+        }
+    }
+
+    /// `jei:delete_player_item` (C2S): `ItemStack.STREAM_CODEC`
+    fn handle_delete_player_item(mut self, ctx: LiveCtx, player: Player, payload: List<u8>) {
+        if not self.has_cheat_permission(ctx, player) {
+            self.send_cheat_permission(ctx, player, false)
+            return
+        }
+        let (target, _) = decode_cheat_stack(ctx, payload, false) else return
+        // PacketDeletePlayerItem compares only the carried item's ID.
+        let carried = self.cursor(ctx, player) else return
+        if not stack_is_empty(carried) and stack_item_id(carried) == stack_item_id(target) {
+            _ = self.set_cursor(ctx, player, [])
+        }
+    }
+
+    fn cursor(self, ctx: LiveCtx, player: Player) -> List<u8>? {
+        if let session = self.crafting_sessions.find(player.raw) { return some(session.carried.copy()) }
+        let ok(stack) = ctx.live_player_stack(player, 499) else return none
+        return some(stack)
+    }
+
+    fn set_cursor(mut self, ctx: LiveCtx, player: Player, stack: own List<u8>) -> bool {
+        if let session = mut self.crafting_sessions.find(player.raw) {
+            if let err(_) = ctx.live_menu_slot(player, -1, stack) { return false }
+            session.carried = stack
+        } else {
+            if let err(_) = ctx.live_player_stack_set(player, 499, stack) { return false }
+        }
+        return true
+    }
+
+    /// Decodes all 4 JEI Recipe Transfer C2S packets and executes transfer on the active menu.
+    fn handle_recipe_transfer(mut self, ctx: LiveCtx, player: Player, payload: own List<u8>, counted: bool, with_result: bool) {
+        var rd = WireReader.new(payload)
+        let op_count = rd.varint() else return
+        if op_count < 0 or op_count > 512 { return }
+        var ops = List<TransferOp>()
+        for _ in 0..usize.wrap(op_count) {
+            let inv_slot = rd.varint() else return
+            let craft_slot = rd.varint() else return
+            let cnt = if counted {
+                let c = rd.varint() else return
+                c
+            } else {
+                1
+            }
+            ops.push(TransferOp { inv_slot: inv_slot, craft_slot: craft_slot, count: cnt })
+        }
+
+        let craft_count = rd.varint() else return
+        if craft_count < 0 or craft_count > 512 { return }
+        var craft_slots = List<i32>()
+        for _ in 0..usize.wrap(craft_count) {
+            let s = rd.varint() else return
+            craft_slots.push(s)
+        }
+
+        let inv_count = rd.varint() else return
+        if inv_count < 0 or inv_count > 512 { return }
+        var inv_slots = List<i32>()
+        for _ in 0..usize.wrap(inv_count) {
+            let s = rd.varint() else return
+            inv_slots.push(s)
+        }
+
+        let max_transfer = rd.bool() else return
+        let require_complete = rd.bool() else return
+        let transfer_id = if with_result {
+            let tid = rd.varint() else return
+            tid
+        } else {
+            0
+        }
+
+        if rd.remaining() != 0 { return }
+
+        let mode = match ctx.player_game_mode(player) { ok(m) => m, err(_) => GAME_MODE_SPECTATOR }
+        if mode == GAME_MODE_SPECTATOR {
+            if with_result { send_transfer_result(ctx, player, transfer_id, false) }
+            return
+        }
+        var success = false
+        if let found = self.crafting_sessions.remove(player.raw) {
+            var session = found
+            if not session.still_valid(ctx, self.crafting_table_state) {
+                session.close_and_return(ctx)
+                if let err(_) = ctx.live_menu_close(player) {}
+                if with_result { send_transfer_result(ctx, player, transfer_id, false) }
+                return
+            }
+            success = session.execute_transfer(
+                ctx,
+                mut self.max_stack_cache,
+                ops,
+                craft_slots,
+                inv_slots,
+                max_transfer,
+                require_complete,
+            )
+            self.crafting_sessions.insert(player.raw, session)
+        } else if let f_session = self.furnace_sessions.find(player.raw) {
+            success = execute_furnace_transfer(
+                f_session,
+                ctx,
+                mut self.max_stack_cache,
+                ops,
+                craft_slots,
+                inv_slots,
+                max_transfer,
+                require_complete,
+            )
+        } else {
+            success = execute_inventory_transfer(
+                player, ctx, mut self.max_stack_cache, ops, craft_slots, inv_slots, max_transfer, require_complete,
+            )
+        }
+
+        if with_result {
+            send_transfer_result(ctx, player, transfer_id, success)
+        }
+    }
+}
+
+// Calcite returns the consumed wire length followed by a live stack. JEI uses
+// the nonempty stack codec, with a single VarInt suffix on give and hotbar.
+fn decode_cheat_stack(ctx: LiveCtx, payload: List<u8>, has_argument: bool) -> (List<u8>, i32)? {
+    let ok(decoded) = ctx.live_stack_decode(payload) else return none
+    if decoded.len() < 12 { return none }
+    let consumed = usize(u32_le(decoded, 0))
+    if consumed > payload.len() { return none }
+    let stack = decoded[4..].copy()
+    if stack_is_empty(stack) or stack_count(stack) > 99 { return none }
+    var rd = WireReader.new(payload[consumed..].copy())
+    var argument = 0
+    if has_argument {
+        let value = rd.varint() else return none
+        argument = value
+    }
+    if rd.remaining() != 0 { return none }
+    return some((stack, argument))
+}
+
+fn send_transfer_result(ctx: LiveCtx, player: Player, transfer_id: i32, success: bool) {
+    let conn = match ctx.player_connection(player) {
+        ok(c) => c,
+        err(_) => return,
+    }
+    // `PacketRecipeTransferResult.STREAM_CODEC`: VAR_INT transferId + BOOL success
+    var w = WireWriter.new()
+    w.varint(transfer_id)
+    w.bool(success)
+    if let err(_) = ctx.custom_payload_send(conn, String(CH_RECIPE_TRANSFER_RESULT), w.buf) {}
+}
+
+fn bool_str(v: bool) -> String {
+    return if v { String("true") } else { String("false") }
+}
+
+fn make_translate_nbt(key: str) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("translate"), Tag.String(String(key)))
+    var out = List<u8>()
+    encode_any(Tag.Compound(m), mut out)
+    return out
+}

@@ -1,0 +1,276 @@
+/// SecurityCraft block/item classification, state manipulation, UUID formatting, and SHA-256 helpers.
+module blocks
+
+import calcite.{BlockPos, Uuid}
+import std.hash.{sha256}
+import std.math.{PI, cos, sin}
+
+/// Extracts the namespaced block ID from a block state string like
+/// `securitycraft:keypad_door[facing=north,half=lower,hinge=left,open=false,powered=false]`.
+pub fn state_block_id(state_str: String) -> String {
+    if let (id, _) = state_str.split_once("[") {
+        return id
+    }
+    return state_str.copy()
+}
+
+/// Parses the properties map from a block state string.
+pub fn state_props(state_str: String) -> LinkedMap<String, String> {
+    var out = LinkedMap<String, String>()
+    let (_, rest) = state_str.split_once("[") else return out
+    let inner = rest.trim_suffix("]")
+    if inner.is_empty() { return out }
+    for pair in inner.split(",") {
+        if let (k, v) = pair.split_once("=") {
+            out.insert(k.trim(), v.trim())
+        }
+    }
+    return out
+}
+
+/// Returns the value of property `key` in a block state string, or `none`.
+pub fn state_prop(state_str: String, key: str) -> String? {
+    let props = state_props(state_str)
+    let value = props.find(String(key)) else return none
+    return some(value.copy())
+}
+
+/// Rebuilds a block state string from `block_id` and `props`.
+pub fn build_state_str(block_id: String, props: LinkedMap<String, String>) -> String {
+    if props.is_empty() { return block_id.copy() }
+    var parts = List<String>()
+    for (k, v) in props {
+        parts.push("{k}={v}")
+    }
+    return "{block_id}[{parts.join(",")}]"
+}
+
+/// Returns a copy of `state_str` with property `key` set to `value`.
+pub fn state_with_prop(state_str: String, key: str, value: str) -> String {
+    let id = state_block_id(state_str.copy())
+    var props = state_props(state_str)
+    props.insert(String(key), String(value))
+    return build_state_str(id, props)
+}
+
+/// True if `block_id` is a SecurityCraft ownable block (reinforced blocks, keypads, scanners,
+/// secret signs, and security devices). Non-ownable ephemeral fields and decorative crystal quartz
+/// are excluded.
+pub fn is_ownable_block(block_id: String) -> bool {
+    if not block_id.starts_with("securitycraft:") { return false }
+    if block_id == "securitycraft:fake_water_block" or block_id == "securitycraft:fake_lava_block" {
+        return false
+    }
+    if block_id == "securitycraft:laser" or block_id == "securitycraft:inventory_scanner_field" {
+        return false
+    }
+    if block_id.starts_with("securitycraft:crystal_quartz") or
+        block_id.starts_with("securitycraft:smooth_crystal_quartz") or
+        block_id == "securitycraft:chiseled_crystal_quartz" {
+        return false
+    }
+    return true
+}
+
+/// True if `block_id` is a two-block tall SecurityCraft door (`half=lower` / `half=upper`).
+pub fn is_two_block_door(block_id: String) -> bool {
+    return block_id == "securitycraft:keypad_door" or
+        block_id == "securitycraft:scanner_door" or
+        block_id == "securitycraft:iron_door_reinforced" or
+        block_id == "securitycraft:reinforced_door" or
+        block_id == "minecraft:iron_door"
+}
+
+/// True if `block_id` is a SecurityCraft passcode-protected block.
+pub fn is_passcode_block(block_id: String) -> bool {
+    return block_id == "securitycraft:key_panel" or
+        block_id == "securitycraft:keypad" or
+        block_id == "securitycraft:keypad_door" or
+        block_id == "securitycraft:keypad_trapdoor" or
+        block_id == "securitycraft:keypad_chest" or
+        block_id == "securitycraft:keypad_barrel" or
+        block_id == "securitycraft:keypad_furnace" or
+        block_id == "securitycraft:keypad_smoker" or
+        block_id == "securitycraft:keypad_blast_furnace" or
+        block_id.starts_with("securitycraft:password_protected_")
+}
+
+/// These containers use owner/list access, without a passcode screen in SecurityCraft.
+pub fn is_reinforced_container(block_id: String) -> bool {
+    return block_id == "securitycraft:reinforced_hopper" or
+        block_id == "securitycraft:reinforced_dispenser" or
+        block_id == "securitycraft:reinforced_dropper"
+}
+
+pub fn container_size(block_id: String) -> u32 {
+    if block_id == "securitycraft:reinforced_hopper" { return 5 }
+    if is_reinforced_container(block_id) { return 9 }
+    if block_id.contains("furnace") or block_id.contains("smoker") { return 3 }
+    return 27
+}
+
+pub fn is_protected_container(block_id: String) -> bool {
+    return is_reinforced_container(block_id) or
+        block_id == "securitycraft:keypad_chest" or
+        block_id == "securitycraft:keypad_barrel" or
+        block_id == "securitycraft:keypad_furnace" or
+        block_id == "securitycraft:keypad_smoker" or
+        block_id == "securitycraft:keypad_blast_furnace" or
+        block_id.starts_with("securitycraft:password_protected_chest") or
+        block_id.starts_with("securitycraft:password_protected_barrel") or
+        block_id.starts_with("securitycraft:password_protected_furnace")
+}
+
+/// True if `block_id` is a door or trapdoor that toggles its `open` property.
+pub fn is_openable_door(block_id: String) -> bool {
+    return block_id == "securitycraft:keypad_door" or
+        block_id == "securitycraft:keypad_trapdoor" or
+        block_id == "securitycraft:scanner_door" or
+        block_id == "securitycraft:scanner_trapdoor" or
+        block_id == "securitycraft:iron_door_reinforced" or
+        block_id == "securitycraft:reinforced_iron_trapdoor" or
+        block_id == "securitycraft:reinforced_door"
+}
+
+/// True if `block_id` is a scanner block (owner/allowlist recognition without passcode).
+pub fn is_scanner_block(block_id: String) -> bool {
+    return block_id == "securitycraft:scanner_door" or
+        block_id == "securitycraft:scanner_trapdoor" or
+        block_id == "securitycraft:retinal_scanner"
+}
+
+/// True if `block_id` is a reinforced door, trapdoor or gate (owner/allowlist toggleable).
+pub fn is_reinforced_entrance(block_id: String) -> bool {
+    return (block_id.starts_with("securitycraft:reinforced_") and block_id.ends_with("_fence_gate")) or
+        block_id == "securitycraft:iron_door_reinforced" or
+        block_id == "securitycraft:reinforced_iron_trapdoor"
+}
+
+/// True if `block_id` emits a redstone pulse by toggling `powered=true/false`.
+pub fn is_powered_switch(block_id: String) -> bool {
+    return block_id == "securitycraft:key_panel" or
+        block_id == "securitycraft:keypad" or
+        block_id == "securitycraft:retinal_scanner" or
+        block_id == "securitycraft:panic_button"
+}
+
+/// Returns the canonical position of a block: for upper halves of two-block doors, returns the
+/// lower half `(x, y - 1, z)` so both halves share identical ownership, passcodes, and lists.
+pub fn canonical_pos(block_id: String, state_str: String, pos: BlockPos) -> BlockPos {
+    if is_two_block_door(block_id) {
+        if state_prop(state_str, "half") == some(String("upper")) {
+            return BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }
+        }
+    }
+    return pos
+}
+
+/// Maps a SecurityCraft block ID to the item ID it drops when removed with Universal Block Remover.
+pub fn item_for_block(block_id: String) -> String {
+    if block_id.ends_with("_cauldron") and block_id.starts_with("securitycraft:reinforced_") {
+        return String("securitycraft:reinforced_cauldron")
+    }
+    if block_id == "securitycraft:horizontal_reinforced_iron_bars" { return String("securitycraft:reinforced_iron_bars") }
+    if block_id.starts_with("securitycraft:secret_") and block_id.ends_with("_wall_hanging_sign") {
+        let base = block_id.trim_suffix("_wall_hanging_sign")
+        return "{base}_hanging_sign"
+    }
+    if block_id == "securitycraft:key_panel" { return String("securitycraft:keypad_item") }
+    if block_id == "securitycraft:keypad_door" { return String("securitycraft:keypad_door_item") }
+    if block_id == "securitycraft:scanner_door" { return String("securitycraft:scanner_door_item") }
+    if block_id == "securitycraft:iron_door_reinforced" { return String("securitycraft:door_indestructible_iron_item") }
+    if block_id == "securitycraft:secret_sign_standing" or block_id == "securitycraft:secret_sign_wall" {
+        return String("securitycraft:secret_sign_item")
+    }
+    if block_id.starts_with("securitycraft:secret_") and (block_id.ends_with("_sign_standing") or block_id.ends_with("_sign_wall")) {
+        let base = block_id.trim_suffix("_standing").trim_suffix("_wall")
+        return "{base}_item"
+    }
+    return block_id.copy()
+}
+
+/// Maps a vanilla block ID (`minecraft:<name>`) to its SecurityCraft reinforced block ID, if any.
+pub fn reinforced_id_for_vanilla(block_id: String) -> String? {
+    if not block_id.starts_with("minecraft:") { return none }
+    let path = block_id.trim_prefix("minecraft:")
+    if path == "iron_door" {
+        return some(String("securitycraft:iron_door_reinforced"))
+    }
+    return some("securitycraft:reinforced_{path}")
+}
+
+/// Maps a SecurityCraft reinforced block ID back to its vanilla block ID, if any.
+pub fn vanilla_id_for_reinforced(block_id: String) -> String? {
+    if block_id == "securitycraft:iron_door_reinforced" {
+        return some(String("minecraft:iron_door"))
+    }
+    if block_id.starts_with("securitycraft:reinforced_") {
+        let path = block_id.trim_prefix("securitycraft:reinforced_")
+        return some("minecraft:{path}")
+    }
+    return none
+}
+
+/// Display title for a protected container block.
+pub fn container_title(block_id: String) -> String {
+    if block_id == "securitycraft:keypad_chest" { return String("Password-Protected Chest") }
+    if block_id == "securitycraft:keypad_barrel" { return String("Password-Protected Barrel") }
+    if block_id == "securitycraft:keypad_furnace" { return String("Password-Protected Furnace") }
+    if block_id == "securitycraft:keypad_smoker" { return String("Password-Protected Smoker") }
+    if block_id == "securitycraft:keypad_blast_furnace" { return String("Password-Protected Blast Furnace") }
+    if block_id == "securitycraft:reinforced_hopper" { return String("Reinforced Hopper") }
+    if block_id == "securitycraft:reinforced_dispenser" { return String("Reinforced Dispenser") }
+    if block_id == "securitycraft:reinforced_dropper" { return String("Reinforced Dropper") }
+    return String("Protected Storage")
+}
+
+/// Formats a Calcite `Uuid` into standard lowercase hyphenated form `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub fn format_uuid(u: Uuid) -> String {
+    var b = List<u8>()
+    b.reserve(16)
+    for i in 0..8usize {
+        let shift = u64((7 - i) * 8)
+        b.push(u8.wrap((u.most >> shift) & 0xFFu64))
+    }
+    for i in 0..8usize {
+        let shift = u64((7 - i) * 8)
+        b.push(u8.wrap((u.least >> shift) & 0xFFu64))
+    }
+    let hex_digits = "0123456789abcdef".to_bytes()
+    var out = List<u8>()
+    out.reserve(36)
+    for i in 0..16usize {
+        if i == 4 or i == 6 or i == 8 or i == 10 {
+            out.push(45u8) // '-'
+        }
+        let byte = b[i]
+        out.push(hex_digits[usize(byte) >> 4])
+        out.push(hex_digits[usize(byte & 0x0Fu8)])
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+/// Encodes raw bytes as lowercase hex string.
+pub fn bytes_to_hex(data: List<u8>) -> String {
+    let hex_digits = "0123456789abcdef".to_bytes()
+    var out = List<u8>()
+    out.reserve(data.len() * 2)
+    for b in data {
+        out.push(hex_digits[usize(b) >> 4])
+        out.push(hex_digits[usize(b & 0x0Fu8)])
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+/// The client supplies its SHA-512 hex digest. Salt the wire value again for server storage.
+pub fn hash_salted_passcode(salt: String, wire_passcode: String) -> String {
+    return bytes_to_hex(sha256("{salt}:{wire_passcode}".to_bytes()))
+}
+
+pub fn sin_deg(deg: f64) -> f64 {
+    return sin(deg * PI / 180.0)
+}
+
+pub fn cos_deg(deg: f64) -> f64 {
+    return cos(deg * PI / 180.0)
+}

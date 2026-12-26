@@ -1,0 +1,456 @@
+/// Construction Sticks 6.0.0 Calx plugin for Calcite 26.4.1 (protocol 779, NeoForge 26.4.1).
+module plugin
+
+import actions.{block_id_of_state, compute_air_job, compute_block_job, consume_one_item, execute_job}
+import calcite.{
+    AbiError, BlockPos, BlockUseCall, CALL_KIND_COMMAND, CALL_KIND_LIVE, CALL_KIND_MESSAGE,
+    Connection, EntityInteractCall, GAME_MODE_CREATIVE, GlobalCtx, LIVE_CALL_ITEM_USE,
+    LIVE_CALL_ITEM_USE_ON, LIVE_CALL_PAYLOAD, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_RELOAD,
+    LIVE_CALL_START, LIVE_CALL_USE_BLOCK, LOG_LEVEL_INFO, LOG_LEVEL_WARN, LiveCtx, LivePlayer,
+    PROTOCOL_STATE_PLAY, Player, REGISTRY_ITEM, REGISTRY_SOUND_EVENT, SOUND_CATEGORY_PLAYER,
+    Vec3, World,
+}
+import calcite.abi
+import calcite.kit.{CommandInput, Source, arg_spec, command_spec}
+import common.{WireReader, register_definitions}
+import config.{DEFAULT_CONFIG_TOML, PluginConfig}
+import gen.tables.{DEFINITIONS}
+import std.bytes.{u32_le, u64_le}
+import std.nbt.{Tag}
+import stick.{
+    HeldStick, LiveStack, StickState, apply_option, dir_name, find_held_stick, install_upgrade,
+    item_name_of, lock_name, match_name, option_message_nbt, plain_text_nbt, stick_in_hand,
+    template_info, upgrade_label,
+}
+import undo.{UndoHistory, encode_pos_set}
+
+const CH_STICK_OPTION: str = "constructionstick:stick_option"
+const CH_REQUEST_PREVIEW: str = "constructionstick:request_preview"
+const CH_PREVIEW_RESULT: str = "constructionstick:preview_result"
+const CH_QUERY_UNDO: str = "constructionstick:query_undo"
+const CH_UNDO_BLOCKS: str = "constructionstick:undo_blocks"
+
+fn word(name: str) -> Tag {
+    return arg_spec(name, String("word"), LinkedMap<String, Tag>(), false)
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    var bytes = List<u8>()
+    bytes.reserve(DEFINITIONS.len())
+    for b in DEFINITIONS { bytes.push(b) }
+    if let err(e) = register_definitions(ctx, bytes) {
+        return e.code
+    }
+
+    // Calcite merges missing defaults into existing configurations.
+    if let err(e) = ctx.config_write_default(String(DEFAULT_CONFIG_TOML)) { return e.code }
+
+    // Register all 5 Construction Sticks NeoForge 26.4.1 play custom payload channels.
+    let play_mask = 1u32 << PROTOCOL_STATE_PLAY
+    let channels: List<str> = [
+        CH_STICK_OPTION,
+        CH_REQUEST_PREVIEW,
+        CH_PREVIEW_RESULT,
+        CH_QUERY_UNDO,
+        CH_UNDO_BLOCKS,
+    ]
+    for ch in channels {
+        if let err(e) = ctx.channel_register(String(ch), play_mask) {
+            return e.code
+        }
+    }
+
+    // Register `/stick` convenience commands in live scope.
+    let cmd_specs = [
+        command_spec([String("stick")], [], -1, String(), "live"),
+        command_spec([String("stick"), String("undo")], [], -1, String(), "live"),
+        command_spec([String("stick"), String("upgrade")], [word("template")], 0, String(), "live"),
+        command_spec([String("stick"), String("option")], [word("key"), word("value")], -1, String(), "live"),
+    ]
+    for spec in cmd_specs {
+        if let err(e) = ctx.command_register(spec) { return e.code }
+    }
+
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    // Registered play channels also fire CALL_KIND_MESSAGE in NetCtx before LIVE_CALL_PAYLOAD;
+    // ignore NetCtx notifications so LiveCtx handles all payloads cleanly with full world access.
+    if kind == CALL_KIND_MESSAGE {
+        return 0
+    }
+    return abi.live_call(token, kind, target, input_len, create)
+}
+
+fn create() -> dyn abi.LiveInstance {
+    return ConstructionStickPlugin {
+        cfg: PluginConfig.defaults(),
+        undo: UndoHistory.new(),
+    }
+}
+
+struct ConstructionStickPlugin {
+    cfg: PluginConfig
+    undo: UndoHistory
+}
+
+impl abi.LiveInstance for ConstructionStickPlugin {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        let live = LiveCtx { token: ctx }
+        return match self.dispatch(live, kind, target, input) {
+            ok(handled) => {
+                if handled {
+                    return abi.invocation_output(ctx, [1u8])
+                }
+                0
+            },
+            err(e) => e.code,
+        }
+    }
+}
+
+impl ConstructionStickPlugin {
+    fn dispatch(mut self, ctx: LiveCtx, kind: u32, target: u64, input: List<u8>) -> bool ! AbiError {
+        if kind == CALL_KIND_COMMAND {
+            try self.handle_command(ctx, input)
+            return false
+        }
+        if kind != CALL_KIND_LIVE {
+            return false
+        }
+        let what = u32.wrap(target)
+        if what == LIVE_CALL_START or what == LIVE_CALL_RELOAD {
+            self.load_config(ctx)
+            return false
+        }
+        if what == LIVE_CALL_PLAYER_LEAVE {
+            if input.len() >= 8 {
+                let player = Player { raw: u64_le(input, 0) }
+                if let ok(uuid) = ctx.player_uuid(player) {
+                    self.undo.remove_player(uuid)
+                }
+            }
+            return false
+        }
+        if what == LIVE_CALL_USE_BLOCK {
+            return self.handle_use_block(ctx, input)
+        }
+        if what == LIVE_CALL_ITEM_USE_ON {
+            return self.handle_item_use_on(ctx, input)
+        }
+        if what == LIVE_CALL_ITEM_USE {
+            return self.handle_item_use(ctx, input)
+        }
+        if what == LIVE_CALL_PAYLOAD {
+            self.handle_payload(ctx, input)
+            return false
+        }
+        return false
+    }
+
+    fn load_config(mut self, ctx: LiveCtx) {
+        let text = match ctx.config_read() {
+            ok(s) => s,
+            err(_) => String(),
+        }
+        self.cfg = PluginConfig.from_toml(text)
+        self.cfg.load_tags(ctx)
+        if let err(_) = ctx.log(
+            LOG_LEVEL_INFO,
+            "Construction Sticks loaded (limits: wood={self.cfg.wooden.limit}, copper={self.cfg.copper.limit}, iron={self.cfg.iron.limit}, diamond={self.cfg.diamond.limit}, netherite={self.cfg.netherite.limit}; undo_history={self.cfg.undo_history})",
+        ) {}
+    }
+
+    /// Sneak + right-clicking a Smithing Table while holding a stick (mainhand) and an upgrade
+    /// template (offhand) applies the template directly to the stick.
+    fn handle_use_block(self, ctx: LiveCtx, input: List<u8>) -> bool {
+        let use = BlockUseCall.decode(input) else return false
+        if use.hand != 0u32 or (use.flags & 1u32) == 0u32 { return false }
+        let block_id = block_id_of_state(ctx, use.state)
+        if block_id != "minecraft:smithing_table" { return false }
+
+        let player = Player { raw: use.player }
+        let lp = match ctx.live_player(player) {
+            ok(p) => p,
+            err(_) => return false,
+        }
+        var held = stick_in_hand(ctx, player, lp.selected, 0u32, self.cfg) else return false
+        let off_bytes = match ctx.live_player_stack(player, 40u32) {
+            ok(b) => b,
+            err(_) => return false,
+        }
+        let off_stack = LiveStack.decode(off_bytes) else return false
+        let off_name = item_name_of(ctx, off_stack.item_id) else return false
+        if template_info(off_name) == none { return false }
+        let ok(true) = ctx.live_may_build(player, use.x, use.y, use.z) else return true
+
+        match upgrade(ctx, player, lp, mut held, off_name) {
+            ok(msg) => {
+                if let ok(snd) = ctx.id_resolve(REGISTRY_SOUND_EVENT, String("minecraft:block.smithing_table.use")) {
+                    if let err(e) = ctx.live_sound(World { raw: use.world }, snd, SOUND_CATEGORY_PLAYER, Vec3 { x: lp.x, y: lp.y, z: lp.z }, 1.0f32, 1.0f32, none) {
+                        if let err(_) = ctx.log(LOG_LEVEL_WARN, "live_sound failed: {e}") {}
+                    }
+                }
+                if let err(e) = ctx.player_send(player, plain_text_nbt(msg, "green"), true) {
+                    if let err(_) = ctx.log(LOG_LEVEL_WARN, "player_send failed: {e}") {}
+                }
+                return true
+            },
+            err(reason) => {
+                if let err(e) = ctx.player_send(player, plain_text_nbt(reason, "red"), true) {
+                    if let err(_) = ctx.log(LOG_LEVEL_WARN, "player_send failed: {e}") {}
+                }
+                return true
+            },
+        }
+    }
+
+    /// Right-clicking a block with a Construction Stick.
+    fn handle_item_use_on(mut self, ctx: LiveCtx, input: List<u8>) -> bool {
+        let use = BlockUseCall.decode(input) else return false
+        let player = Player { raw: use.player }
+        let world = World { raw: use.world }
+        let lp = match ctx.live_player(player) {
+            ok(p) => p,
+            err(_) => return false,
+        }
+        let uuid = match ctx.player_uuid(player) {
+            ok(u) => u,
+            err(_) => return false,
+        }
+        var held = stick_in_hand(ctx, player, lp.selected, use.hand, self.cfg) else return false
+        let clicked = BlockPos { x: use.x, y: use.y, z: use.z }
+
+        // If player is holding the Undo keybind, undo the most recent operation near the clicked block.
+        if self.undo.is_active(uuid) {
+            let restored = self.undo.undo_latest(ctx, player, uuid, lp, some(clicked))
+            return restored > 0
+        }
+
+        let plan = compute_block_job(ctx, world, player, lp, held.state, self.cfg, clicked, use.face)
+        let placed = execute_job(ctx, world, player, uuid, lp, mut held, plan, self.cfg, mut self.undo)
+        return placed > 0
+    }
+
+    /// Right-clicking in air with a Construction Stick (Angel core midair placement).
+    fn handle_item_use(mut self, ctx: LiveCtx, input: List<u8>) -> bool {
+        let use = EntityInteractCall.decode(input) else return false
+        // Ignore when sneaking (matches ItemStick.use: !player.isCrouching()).
+        if (use.flags & 2u32) != 0u32 { return false }
+        let player = Player { raw: use.player }
+        let world = World { raw: use.world }
+        let lp = match ctx.live_player(player) {
+            ok(p) => p,
+            err(_) => return false,
+        }
+        let uuid = match ctx.player_uuid(player) {
+            ok(u) => u,
+            err(_) => return false,
+        }
+        var held = stick_in_hand(ctx, player, lp.selected, use.hand, self.cfg) else return false
+        let plan = compute_air_job(ctx, world, player, lp, held.state, self.cfg)
+        let placed = execute_job(ctx, world, player, uuid, lp, mut held, plan, self.cfg, mut self.undo)
+        return placed > 0
+    }
+
+    /// Handles NeoForge 26.4.1 C2S payloads on `constructionstick:*` channels.
+    fn handle_payload(mut self, ctx: LiveCtx, input: List<u8>) {
+        if input.len() < 12 { return }
+        let player = Player { raw: u64_le(input, 0) }
+        let name_len = usize(u32_le(input, 8))
+        if input.len() < 12 + name_len { return }
+        let channel = String.from_utf8(input[12..12 + name_len].copy()) else return
+        let payload = input[12 + name_len..].copy()
+
+        if channel == CH_STICK_OPTION {
+            self.on_packet_stick_option(ctx, player, payload)
+        } else if channel == CH_REQUEST_PREVIEW {
+            self.on_packet_request_preview(ctx, player, payload)
+        } else if channel == CH_QUERY_UNDO {
+            self.on_packet_query_undo(ctx, player, payload)
+        }
+    }
+
+    /// C2S `constructionstick:stick_option`: (key: String, value: String, notify: bool).
+    fn on_packet_stick_option(self, ctx: LiveCtx, player: Player, payload: own List<u8>) {
+        var r = WireReader.new(payload)
+        let key = r.string() else return
+        let value = r.string() else return
+        let notify = r.bool() else return
+        if r.remaining() != 0 { return }
+
+        let lp = match ctx.live_player(player) {
+            ok(p) => p,
+            err(_) => return,
+        }
+        var held = find_held_stick(ctx, player, lp.selected, self.cfg) else return
+        let feedback = apply_option(mut held.stack, mut held.state, key, value) else return
+        if let err(e) = ctx.live_player_stack_set(player, held.slot, held.stack.encode()) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "live_player_stack_set failed: {e}") {}
+            return
+        }
+
+        if notify {
+            if let err(e) = ctx.player_send(player, option_message_nbt(feedback.0, feedback.1, feedback.2), true) {
+                if let err(_) = ctx.log(LOG_LEVEL_WARN, "player_send failed: {e}") {}
+            }
+        }
+    }
+
+    /// C2S `constructionstick:request_preview` -> S2C `constructionstick:preview_result`.
+    /// Wire format of PacketRequestPreview:
+    ///   BlockHitResult.STREAM_CODEC: pos(BlockPos i64), direction(VarInt), cursor(3x f32), inside(bool), worldBorderHit(bool)
+    ///   ItemStack.STREAM_CODEC: decoded via live_stack_decode
+    fn on_packet_request_preview(self, ctx: LiveCtx, player: Player, payload: own List<u8>) {
+        var r = WireReader.new(payload)
+        let pos = r.block_pos() else return
+        let dir_raw = r.varint() else return
+        // Skip cursor_x, cursor_y, cursor_z (3x 4-byte floats) + inside (bool) + worldBorderHit (bool)
+        if dir_raw < 0 or dir_raw > 5 or r.remaining() <= 14 { return }
+        _ = r.bytes(14)
+
+        let lp = match ctx.live_player(player) {
+            ok(p) => p,
+            err(_) => return,
+        }
+        let world = World { raw: lp.world }
+
+        let held = find_held_stick(ctx, player, lp.selected, self.cfg) else return
+        let tail = r.buf[r.pos..].copy()
+        let ok(decoded) = ctx.live_stack_decode(tail) else return
+        if decoded.len() < 12 or usize(u32_le(decoded, 0)) != tail.len() { return }
+        let preview = LiveStack.decode(decoded[4..].copy()) else return
+        if preview.item_id != held.stack.item_id { return }
+        let st_state = StickState.read(preview, held.state.item_name, held.state.tier)
+        let face = u32.wrap(dir_raw)
+        let plan = compute_block_job(ctx, world, player, lp, st_state, self.cfg, pos, face)
+
+        var positions = List<BlockPos>()
+        for a in plan.actions {
+            positions.push(BlockPos { x: a.x, y: a.y, z: a.z })
+        }
+        let out = encode_pos_set(positions)
+        if let err(e) = ctx.custom_payload_send(Connection { raw: lp.connection }, String(CH_PREVIEW_RESULT), out) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "custom_payload_send failed: {e}") {}
+        }
+    }
+
+    /// C2S `constructionstick:query_undo`: (undoPressed: bool) -> S2C `constructionstick:undo_blocks`.
+    fn on_packet_query_undo(mut self, ctx: LiveCtx, player: Player, payload: own List<u8>) {
+        var r = WireReader.new(payload)
+        let pressed = r.bool() else return
+        if r.remaining() != 0 { return }
+        let lp = match ctx.live_player(player) {
+            ok(p) => p,
+            err(_) => return,
+        }
+        let uuid = match ctx.player_uuid(player) {
+            ok(u) => u,
+            err(_) => return,
+        }
+        self.undo.update_client(ctx, uuid, lp, pressed)
+    }
+
+    /// `/stick`, `/stick undo`, `/stick upgrade [template]`, `/stick option <key> <value>`.
+    fn handle_command(mut self, ctx: LiveCtx, input: List<u8>) ! AbiError {
+        let cmd = match CommandInput.read(input) {
+            ok(c) => c,
+            err(_) => return,
+        }
+        let Source.Player(player) = cmd.sender else {
+            try ctx.command_reply(plain_text_nbt(String("This command must be run by a player."), "red"), true)
+            return
+        }
+        let lp = match ctx.live_player(player) {
+            ok(p) => p,
+            err(_) => return,
+        }
+        let uuid = match ctx.player_uuid(player) {
+            ok(u) => u,
+            err(_) => return,
+        }
+        let sub = if cmd.path.len() >= 2 { cmd.path[1].copy() } else { String() }
+
+        if sub == "undo" {
+            let restored = self.undo.undo_latest(ctx, player, uuid, lp, none)
+            if restored > 0 {
+                try ctx.command_reply(plain_text_nbt("Undid {restored} blocks.", "green"), false)
+            } else {
+                try ctx.command_reply(plain_text_nbt(String("Nothing to undo in this world."), "yellow"), true)
+            }
+            return
+        }
+
+        var held = find_held_stick(ctx, player, lp.selected, self.cfg) else {
+            try ctx.command_reply(plain_text_nbt(String("Hold a Construction Stick in your hand."), "red"), true)
+            return
+        }
+
+        if sub == "option" {
+            let Tag.String(key) = cmd.args.find(String("key")) else return
+            let Tag.String(val) = cmd.args.find(String("value")) else return
+            let fb = apply_option(mut held.stack, mut held.state, key.copy(), val.copy()) else {
+                try ctx.command_reply(plain_text_nbt("Invalid option or unavailable upgrade: {key} {val}.", "red"), true)
+                return
+            }
+            try ctx.live_player_stack_set(player, held.slot, held.stack.encode())
+            try ctx.command_reply(option_message_nbt(fb.0, fb.1, fb.2), false)
+            return
+        }
+
+        if sub == "upgrade" {
+            let name = if let Tag.String(arg) = cmd.args.find(String("template")) {
+                arg.copy()
+            } else {
+                let off = LiveStack.decode(try ctx.live_player_stack(player, 40)) else {
+                    try ctx.command_reply(plain_text_nbt(String("Hold an upgrade template in your offhand or specify a template."), "yellow"), true)
+                    return
+                }
+                item_name_of(ctx, off.item_id) ?? String()
+            }
+            match upgrade(ctx, player, lp, mut held, name) {
+                ok(msg) => try ctx.command_reply(plain_text_nbt(msg, "green"), false),
+                err(reason) => try ctx.command_reply(plain_text_nbt(reason, "red"), true),
+            }
+            return
+        }
+
+        // Default `/stick`: print current stick configuration and installed upgrades.
+        let s = held.state
+        let rep = if s.replace { "yes" } else { "no" }
+        let rnd = if s.random { "yes" } else { "no" }
+        let unb = if s.has_unbreakable { String(" (Unbreakable)") } else { " (Durability: {s.remaining_durability(false)}/{s.tier.durability})" }
+        let summary = "{s.item_name}{unb} | Core: {upgrade_label(s.selected)} | Lock: {lock_name(s.lock)} | Dir: {dir_name(s.direction)} | Match: {match_name(s.match_mode)} | Replace: {rep} | Random: {rnd} | Limit: {s.tier.limit}"
+        try ctx.command_reply(plain_text_nbt(summary, "aqua"), false)
+    }
+}
+
+/// Validate before taking a template. Restore the original stick if payment fails.
+fn upgrade(ctx: LiveCtx, player: Player, lp: LivePlayer, held: mut HeldStick, name: String) -> String ! String {
+    let (_, upgrade_id, _) = template_info(name) else fail String("Unknown upgrade template.")
+    let original = held.stack.encode()
+    let message = try install_upgrade(mut held.stack, mut held.state, name)
+    let template = upgrade_id.replace("upgrade_", "template_")
+    let ok(item) = ctx.id_resolve(REGISTRY_ITEM, template) else fail String("Unknown upgrade template.")
+    if let err(_) = ctx.live_player_stack_set(player, held.slot, held.stack.encode()) {
+        fail String("Could not save the upgraded stick.")
+    }
+    let creative = lp.game_mode == GAME_MODE_CREATIVE or (lp.flags & 32u32) != 0
+    if not creative and not consume_one_item(ctx, player, u32.wrap(item.raw)) {
+        if let err(e) = ctx.live_player_stack_set(player, held.slot, original) {
+            if let err(_) = ctx.log(LOG_LEVEL_WARN, "Could not roll back upgrade: {e}") {}
+            fail String("Could not restore the original stick.")
+        }
+        fail "You need a {template} in your inventory."
+    }
+    return message
+}

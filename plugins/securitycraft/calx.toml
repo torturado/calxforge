@@ -1,0 +1,8 @@
+[package]
+name = "securitycraft"
+version = "1.0.0"
+allow_unsafe_modules = ["calcite.abi"]
+
+[dependencies]
+calcite = { path = "../../calcite-src/plugins/sdk" }
+common = { path = "../common" }
