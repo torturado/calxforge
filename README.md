@@ -183,12 +183,14 @@ The native `tick query` counters are cumulative. The runner reports differences 
 
 - `tick_ns` covers the server tick. Within that time, `world_ns` covers the world phase, including `machines_ns` for machine batches and `levels_ns` for empty level batches. `saves_ns` times on-demand snapshots wherever they occur and can overlap those intervals.
 - Within `machines_ns`, `machine_elapsed_ns` spans the socket call. It includes `machine_java_ns` for Java batch handling, which includes `machine_codecs_ns` for reading and writing frames. The difference between socket and Java time includes scheduling and dispatch. `machine_native_ns` measures native frame coding outside the socket call. `machine_nbt_bytes` counts both directions, including neighbor states. Divide by `machine_callbacks` for per-machine tick costs.
-- Frame preparation includes copying saved fields and separating the client tag (`copy_ns`), checking revisions and saved data (`match_ns`) and collecting neighboring states (`neighbors_ns`). `neighbor_codec_ns` is part of native frame coding.
+- Frame preparation includes separating the client tag from the owned block entity data (`copy_ns`), checking revisions and saved data (`match_ns`) and collecting neighboring states (`neighbors_ns`). The first counter starts after the block entity read. Older builds also copied the returned fields inside this interval. `neighbor_codec_ns` is part of native frame coding.
 - `feature_ns` sums completed generation batches across concurrent threads. It includes reads of 4×4×4 cubes (`cube_ns`), biomes (`biome_ns`) and 16×16 heightmaps (`height_ns`). Each batch requests a map once per chunk and height type. These totals can exceed elapsed time.
 
-The runner reports client CPU separately. It estimates `other_busy_cores` by subtracting server and client CPU seconds from host user and system time and dividing by elapsed seconds. The host can still schedule unrelated work on either CPU set.
+The runner reports client CPU separately. It estimates `other_busy_cores` by subtracting server and client CPU seconds from Linux user, nice, system and interrupt time and dividing by elapsed seconds. Sampling and timer resolution can push this residual below zero. Earlier measurements omitted nice and interrupt time and included memory sampling in process CPU intervals. The server CPU figures use process counters directly.
 
 The CPU and PSS breakdown covers the JVM, Calcite game process, Calcite supervisor and remaining processes including the launcher. Each sample uses the same endpoints as the totals. When Linux exposes per-thread `schedstat`, the runner records execution time (`main_run_ns`) and time runnable in the CPU queue (`main_runqueue_ns`) for the game thread. Native runs also report the JVM's server thread under `worker_*` and group Calcite's tick workers, chunk workers, world generation, lighting, anti-xray, codecs, chunk and entity I/O and save threads by name. Each group covers threads present at the start of the sample. Groups with missing end readings are omitted. Run queue time excludes blocking on sockets, locks and timers.
+
+`unassigned_calcite_cpu_s` is the game process CPU minus the reported native thread times. It includes short-lived workers and sampling differences. Each PSS reading averages the two endpoints and can miss peaks.
 
 After two seconds at normal speed the runner reads every chamber's progress at both ends of a six-second window. Each chamber should advance 0.6 units per tick, with one unit of rounding and two ticks of timing tolerance. The runner verifies the contents of all chests again after a final sprint outside this interval.
 
@@ -265,7 +267,32 @@ Use `CALXFORGE_GC=default` for the default collector or `--groups 1` to place al
 
 To measure background work during ordinary play, replace `--flush-control` with `--steady-control`. This leaves the players and machines running for 30 more seconds at 20 TPS before repeating the six-second window. Both controls require `--factory`.
 
-For the flat control, use the extended 2,000-tick command with the mixed pack paths and add `--client-processes 4 --client-cpus 12,13,14,15`. Each series below uses two paired starts in alternating order. The table shows medians of six flat sprints or four factory sprints per server, and two six-second windows per live column. The live P95 column describes the first window. The final column measures CPU after the flush.
+The `post_sprint` interval starts after the last timed sprint and its chunk wait. It includes activity and output checks, ticket removal, clearing and resetting the factory, both live windows and the time between them. Use this interval to compare total CPU after the sprint. Adding either live window would count its CPU twice. The `between` sample checks client inputs, game time and native machine callbacks during the middle 30 seconds. Chamber meters can reset as recipes complete during this longer interval.
+
+### Mixed pack after the terrain and machine changes
+
+Calcite now avoids restarting idle terrain work when only save pressure or join priority changes. It also takes ownership of the machine data returned by the world when separating the client tag. Two isolated comparisons against `aed1331` measured a drop in median chunk worker CPU from 1.353 to 0.692 seconds per factory sprint and a drop in `copy_ns` from 80.12 to 6.47 ms. The latter was smaller than the variation in total sprint time.
+
+The combined build used 32 protocol clients in eight groups and the five-tick journal. For flat terrain, run the extended 2,000-tick command with the mixed pack paths and add `--client-processes 4 --client-cpus 12,13,14,15`. For the factory, use the mixed command above with `--steady-control` in place of `--flush-control`. Each series used two paired starts in opposite orders on the same i5-13500. Sprint medians cover six flat or four factory sprints per server. Live medians cover two starts. The last column uses the final 100 ticks of the later factory window or the sole flat window.
+
+| Load | Server | Sprint CPU (s) | Sprint PSS (MiB) | Sprint MSPT | First live CPU (s) | Full post-sprint CPU (s) | Live P95 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flat, Serial | NeoForge | 6.785 | 1411.9 | 1.700 | 2.295 | — | 11.35 |
+| Flat, Serial | Calcite | 4.520 | 1007.4 | 1.005 | 1.460 | — | 14.35 |
+| Factory, Serial | NeoForge | 21.055 | 2068.9 | 4.170 | 4.015 | 39.195 | 30.70 |
+| Factory, Serial | Calcite | 18.190 | 1499.3 | 4.145 | 6.500 | 32.075 | 18.10 |
+| Factory, default | NeoForge | 21.065 | 2168.9 | 3.835 | 4.015 | 39.835 | 22.35 |
+| Factory, default | Calcite | 18.805 | 1743.8 | 4.280 | 6.480 | 31.955 | 18.70 |
+
+In the flat world, all six Calcite sprints used less CPU and PSS and had lower MSPT than every NeoForge sprint. Medians fell 33.4%, 28.6% and 40.9%, respectively. At normal speed P50 fell from 7.45 to 5.05 ms and P95 rose from 11.35 to 14.35 ms. Each sprint yielded 18 dust. Each live window advanced 121 ticks and consumed 605 energy.
+
+Every factory sprint produced 120 dust and loaded 16 requested chunks. Calcite ran 64,800 mod ticker callbacks per sprint. With Serial GC, sprint CPU fell 13.6% and PSS fell 27.5%. Sprint MSPT fell 0.6% in this series and rose 2.6% in a separate run. With the default collector, sprint CPU fell 10.7% and PSS fell 19.6%, while MSPT rose 11.6%.
+
+The first six-second live window cost 61.9% more CPU with Serial GC and 61.4% more with the default collector. Over the full post-sprint interval of about 45 seconds, CPU fell 18.2% and 19.8%, respectively. With Serial GC the chunk workers, generation coordinator, chunk saver and chunk I/O used 2.11 CPU seconds in the first window and 0.41 in the later one. Some threads exited during sampling. The players stayed in their groups while turning and using items. Continuous exploration could keep generation active.
+
+### Mixed pack with the earlier native patch at `aed1331`
+
+Each series below uses two paired starts in alternating order. The table shows medians of six flat sprints or four factory sprints per server, and two six-second windows per live column. The live P95 column describes the first window. The final column measures CPU after the flush.
 
 | Load | Server | Sprint CPU (s) | PSS (MiB) | MSPT | Elapsed (s) | Live CPU (s) | Live P95 (ms) | Next live CPU (s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -288,7 +315,7 @@ With players spread across eight groups the default journal setting reduced spri
 
 ### Factory at 20 TPS after a further 30 seconds
 
-We repeated the mixed eight-group factory command with `--steady-control` in place of `--flush-control`. Serial GC used two pairs of fresh processes. The default collector used one pair (`--runs 1`). The players stayed in their groups, turning and using items throughout. Every six-second sample advanced 121 ticks, with 4,356 native mod ticker callbacks and 72 or 73 progress units in each of the 12 chambers. Both servers produced 120 dust per batch.
+We repeated the mixed eight-group factory command at `aed1331` with `--steady-control` in place of `--flush-control`. Serial GC used two pairs of fresh processes. The default collector used one pair (`--runs 1`). The players stayed in their groups, turning and using items throughout. Every six-second sample advanced 121 ticks, with 4,356 native mod ticker callbacks and 72 or 73 progress units in each of the 12 chambers. Both servers produced 120 dust per batch.
 
 | Collector | Server | First CPU (s) | Later CPU (s) | Later PSS (MiB) | Later P50 (ms) | Later P95 (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

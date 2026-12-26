@@ -239,7 +239,7 @@
          if self.columns.hopper_batch == none and (self.columns.block_entities.contains(k) or self.live_vib_chunks.contains(k)) {
              if not self.columns.block_entities.contains(k) {
                  if self.columns.ensure_block_entities(k) {
-@@ -38461,6 +38501,243 @@
+@@ -38461,13 +38501,254 @@
  }
 
  impl Level {
@@ -384,6 +384,7 @@
 +        let Env { facts: f, .. } = shared.value
 +        let items = self.shared_items.copy() else return changes
 +        var frames = List<MachineFrame>()
++        frames.reserve(queue.len())
 +        var seen = OpenHashSet<i64>()
 +        var reserved = OpenHashSet<i64>()
 +        for (pos, state) in queue {
@@ -392,13 +393,14 @@
 +            let Tag.Compound(fields) = self.saved_block_entity(x, y, z) ?? Tag.End else continue
 +            let ok(power) = best_neighbour_signal(f, self, x, y, z, true) else continue
 +            let copying = unsafe { Instant.now() }
-+            var saved = fields.copy()
++            var saved = fields
 +            let previous = saved.remove(String(CLIENT_DATA))
 +            self.machine_stats.copy_ns += unsafe { Instant.now() }.nanos_since(copying)
 +            var offer = self.machine_offer(f, pos)
-+            if let input = offer.copy() {
-+                if reserved.contains(input.hopper.pack()) { offer = none }
-+                else { reserved.insert(input.hopper.pack()) }
++            let source = if let input = offer { some(input.hopper.pack()) } else { none }
++            if let key = source {
++                if reserved.contains(key) { offer = none }
++                else { reserved.insert(key) }
 +            }
 +            var output = self.machine_output(f, pos)
 +            if let (below, _) = output {
@@ -456,7 +458,9 @@
 +                let (to, slot) = frames[i].output!
 +                if not self.set_container_slot_at(to.x, to.y, to.z, slot, some(stack.copy())) { continue }
 +            }
-+            let send = if let update = result.client { frames[i].previous != some(Tag.Compound(update.copy())) } else { false }
++            let send = if let update = result.client {
++                if let Tag.Compound(previous) = frames[i].previous { previous != update } else { true }
++            } else { false }
 +            let changed = if let saved = result.saved { frames[i].saved != saved } else { false }
 +            if changed or send {
 +                if not self.put_custom_block_entity(x, y, z, result.saved, result.client) { continue }
@@ -483,6 +487,14 @@
      /// Sets the custom block entity at x, y, z as its plugin's live instance says: what it saves,
      /// `saved`, in place of all but its ID and place, and what clients get of it, `client`, kept
      /// beside that under `CLIENT_DATA`. With none for either, that stays as it is. Whether there's
+     /// a custom one there.
+     pub fn put_custom_block_entity(mut self, x: i32, y: i32, z: i32, saved: JavaHashMap<String, Tag>?, client: JavaHashMap<String, Tag>?) -> bool {
+         let shared = self.shared_env() else return false
+-        let f = shared.value.facts.copy()
++        let Env { facts: f, .. } = shared.value
+         let state = self.held_block(x, y, z) else return false
+         if not f.has_block_entity(state) { return false }
+         let kind = f.block_entity_kind(f.block(state)) else return false
 --- a/src/server/network.calx
 +++ b/src/server/network.calx
 @@ -8,7 +8,8 @@
@@ -1500,3 +1512,24 @@
  /// `pick_item`, a `String`;
  /// `held`, a `String` of SNBT for a list of 3 numbers; `data`, a
  /// `String` of SNBT for a list of synced data slots, each a compound with a `name` string, an
+--- a/src/server/chunk_jobs.calx
++++ b/src/server/chunk_jobs.calx
+@@ -8371,11 +8371,13 @@
+         if work {
+             s.busy()
+         }
+-        // What its jobs and looks bring back isn't asked of it (CAL-1751).
+-        let asked = match m {
+-            GenIn.FenceRegistry(_) | GenIn.CancelRegistry(_) | GenIn.RegistryProbed(_, _) => false,
+-            GenIn.AuxiliaryDone | GenIn.Flush(_, _) => false,
+-            GenIn.Written(_, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.MadeBatch(_, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.FinishedBatch(_, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) | GenIn.TouchRegion(_) | GenIn.SaverCount(_) => false,
++        // A save-pressure or join-priority update changes dispatch limits.
++        // Rearming idle renewal for it can rebuild the dependencies of held
++        // terrain even though nobody requested another chunk (CAL-1751).
++        let asked = work and match m {
++            GenIn.Made(_, _, _) | GenIn.MadeBatch(_, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.FinishedBatch(_, _) => false,
++            GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) => false,
++            GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) => false,
+             _ => true,
+         }
+         if asked {

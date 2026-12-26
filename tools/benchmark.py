@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from collections import Counter, deque
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -28,6 +28,7 @@ FULL_VIEW = view_signature(VIEW_OFFSETS)
 NATIVE_THREADS = {
     "Saver", "Chunk saver", "Save writer", "Chunk worker", "Worldgen", "Worldgen main",
     "Chunk IO", "Entity IO", "Codec", "Anti-xray rays", "Light", "Light shard",
+    "Journal merge", "World store", "File writer", "Templates",
 }
 SPRINT = r"Sprint completed with (\d+) ticks per second, or ([\d.]+) ms per tick"
 PERCENTILES = r"P50: ([\d.]+)ms P95: ([\d.]+)ms P99: ([\d.]+)ms\. Sample: 100"
@@ -462,19 +463,30 @@ def scheduling(threads):
     return times
 
 
-def snapshot(processes):
-    cpu = Counter()
+def memory_snapshot(roles):
     memory = dict(rss=0, pss=0, swap=0, jvm_pss=0, calcite_pss=0, supervisor_pss=0, other_pss=0)
-    for process in processes:
-        times = process.cpu_times()
-        role = process_role(process)
-        cpu[role] += times.user + times.system
+    for process, role in roles.items():
         pages = process.memory_full_info()
         memory["rss"] += pages.rss
         memory["pss"] += pages.pss
         memory["swap"] += pages.swap
         memory[f"{role}_pss"] += pages.pss
-    return cpu, memory
+    return memory
+
+
+def cpu_snapshot(roles, clients):
+    cpu = Counter()
+    for process, role in roles.items():
+        times = process.cpu_times()
+        cpu[role] += times.user + times.system
+    return cpu, sum(sum(client.cpu_times()[:2]) for client in clients)
+
+
+def host_cpu():
+    times = psutil.cpu_times()
+    # Linux accounts interrupt time and niced tasks separately. Guest time is
+    # already included in user and nice. I/O wait is idle time.
+    return times.user + times.nice + times.system + times.irq + times.softirq
 
 
 @contextmanager
@@ -482,21 +494,22 @@ def resources(server, clients):
     sample = {}
     processes = [server, *server.children(recursive=True)]
     threads = server_threads(processes)
-    client_start = sum(sum(client.cpu_times()[:2]) for client in clients)
-    cpu, memory = snapshot(processes)
-    host = psutil.cpu_times()
+    roles = {process: process_role(process) for process in processes}
+    memory = memory_snapshot(roles)
     before = scheduling(threads)
+    host = host_cpu()
+    cpu, client_start = cpu_snapshot(roles, clients)
     start = time.monotonic()
     yield sample
     elapsed = time.monotonic() - start
+    end_cpu, client_end = cpu_snapshot(roles, clients)
+    busy = host_cpu() - host
     after = scheduling(threads)
-    end_host = psutil.cpu_times()
     current = [server, *server.children(recursive=True)]
     if set(current) != set(processes):
         raise RuntimeError("Server process tree changed during measurement")
-    end_cpu, end_memory = snapshot(current)
-    client_cpu = sum(sum(client.cpu_times()[:2]) for client in clients) - client_start
-    busy = end_host.user + end_host.system - host.user - host.system
+    end_memory = memory_snapshot(roles)
+    client_cpu = client_end - client_start
     server_cpu = end_cpu.total() - cpu.total()
     sample.update(wall_s=elapsed, cpu_s=server_cpu, host_busy_cores=busy / elapsed,
                   client_cpu_s=client_cpu, other_busy_cores=(busy - server_cpu - client_cpu) / elapsed)
@@ -507,15 +520,21 @@ def resources(server, clients):
     for key, value in before.items():
         if key in after:
             sample[key] = after[key] - value
+    if "calcite" in cpu:
+        assigned = sum(value for key, value in sample.items()
+                       if key.endswith("_run_ns") and key != "worker_run_ns")
+        sample["unassigned_calcite_cpu_s"] = sample["calcite_cpu_s"] - assigned / 1e9
 
 
 @asynccontextmanager
-async def measured_interval(console, server):
+async def measured_interval(console, server, *, on_finish=None):
     # Read client counters outside the CPU measurement. Client activity follows
     # wall time, so record the actual packet deltas for each measured phase.
     before = await console.activity()
     with resources(server, console.clients) as sample:
         yield sample
+    if on_finish is not None:
+        on_finish()
     after = await console.activity()
     # Compare each sender with its own clock. Short flushes can straddle a
     # single input tick. Longer phases must sustain the requested 20 Hz.
@@ -540,7 +559,7 @@ async def measured_interval(console, server):
 async def read_progress(console, args, native, *, sample_meters=False):
     # Console commands can straddle game ticks. Bracket every live factory
     # reading so all meters and the machine counters refer to one game time.
-    if not (sample_meters and args.factory):
+    if not args.factory:
         return await read_sample(console, args, native, sample_meters)
     for _ in range(3):
         sample = await read_sample(console, args, native, sample_meters)
@@ -560,8 +579,7 @@ async def read_sample(console, args, native, sample_meters):
             commands.append(f"{origin} run data get block {meter['position']} {meter['path']}")
     if args.factory:
         commands.append("tick query")
-        if sample_meters:
-            commands.append("time query gametime")
+        commands.append("time query gametime")
     console.send("\n".join(commands))
     clock = await console.expect(r"The game time is (\d+) tick")
     reading = None
@@ -598,7 +616,7 @@ def counter_delta(before, after):
     return delta
 
 
-async def factory_sprint(console, args, native, index):
+async def factory_sprint(console, args, native, index, *, post_sprint=None):
     await arm_factory(console, args.factory)
     # Each fresh world uses disjoint regions well outside the players' view and
     # the generation halo of earlier requests. Count only the 16 requested chunks.
@@ -609,7 +627,8 @@ async def factory_sprint(console, args, native, index):
         raise RuntimeError(f"Generation targets already loaded: {area}")
     start, _, before, _ = await read_progress(console, args, native)
     # Index zero warms up the world and worker before sampling the process tree.
-    interval = measured_interval(console, psutil.Process(console.process.pid)) if index else nullcontext({})
+    interval = measured_interval(console, psutil.Process(console.process.pid),
+                                 on_finish=post_sprint) if index else nullcontext({})
     async with interval as sample:
         # A frozen 26.4 server resumes for one ordinary tick before the timed ticks.
         console.send(f"tick sprint {args.ticks - 1}")
@@ -636,15 +655,18 @@ async def factory_sprint(console, args, native, index):
                 new_chunks=len(targets), **delta, **sample)
 
 
-async def live_window(console, args, native, server):
+async def live_window(console, args, native, server, *, seconds=6):
+    # A long control can span recipe resets. Count ticks and callbacks there,
+    # then check the per-chamber meters in each short window.
+    sample_meters = seconds == 6
     async with measured_interval(console, server) as realtime:
-        start, before, counters, _ = await read_progress(console, args, native, sample_meters=True)
-        await asyncio.sleep(6)
-        end, after, final_counters, live = await read_progress(console, args, native, sample_meters=True)
+        start, before, counters, _ = await read_progress(console, args, native, sample_meters=sample_meters)
+        await asyncio.sleep(seconds)
+        end, after, final_counters, live = await read_progress(console, args, native, sample_meters=sample_meters)
     ticks = end - start
     realtime.update(ticks=ticks, tps=ticks / realtime["wall_s"], **counter_delta(counters, final_counters))
-    if ticks < 116 or ticks > 124:
-        raise RuntimeError(f"Expected six seconds at 20 TPS, got {realtime}")
+    if abs(ticks - 20 * seconds) > 4:
+        raise RuntimeError(f"Expected {seconds} seconds at 20 TPS, got {realtime}")
     if native and args.factory and realtime["machine_ticks"] != ticks:
         raise RuntimeError(f"Expected a machine batch on every live tick, got {realtime}")
     if args.machine:
@@ -658,7 +680,7 @@ async def live_window(console, args, native, server):
     await console.expect(f"There are {args.players} of a max of ")
     realtime.update(zip(("p50_mspt", "p95_mspt", "p99_mspt"), map(float, live.groups())))
     meters = None
-    if args.factory and "meter" in args.factory:
+    if sample_meters and args.factory and "meter" in args.factory:
         rate = args.factory["meter"]["per_tick"]
         progress = [b - a for a, b in zip(before, after, strict=True)]
         if any(abs(change - ticks * rate) > 1 + 2 * abs(rate) for change in progress):
@@ -670,37 +692,45 @@ async def live_window(console, args, native, server):
 
 async def measure(console, args, native):
     server = psutil.Process(console.process.pid)
-    samples = []
-    for index in range(1, args.sprints + 1):
+    result = {}
+    with ExitStack() as intervals:
+        def start_post_sprint():
+            result["post_sprint"] = intervals.enter_context(resources(server, console.clients))
+
+        samples = []
+        for index in range(1, args.sprints + 1):
+            if args.factory:
+                last = args.steady_control and index == args.sprints
+                sample = await factory_sprint(console, args, native, index,
+                                              post_sprint=start_post_sprint if last else None)
+                samples.append(sample)
+                continue
+            await arm_machine(console, args)
+            async with measured_interval(console, server) as sample:
+                console.send(f"tick sprint {args.ticks}")
+                report = await console.expect(SPRINT, 240)
+            await check_machine(console, args)
+            samples.append(dict(tps=int(report[1]), mspt=float(report[2]), **sample))
+        # Keep the same machine running while clients interact at 20 TPS.
         if args.factory:
-            samples.append(await factory_sprint(console, args, native, index))
-            continue
-        await arm_machine(console, args)
-        async with measured_interval(console, server) as sample:
-            console.send(f"tick sprint {args.ticks}")
-            report = await console.expect(SPRINT, 240)
-        await check_machine(console, args)
-        samples.append(dict(tps=int(report[1]), mspt=float(report[2]), **sample))
-    # Keep the same machine running while clients interact at 20 TPS.
-    if args.factory:
-        await arm_factory(console, args.factory)
-        console.send("tick unfreeze")
-        await console.expect("The game is running normally")
-        # Allow the real-time scheduler to settle after the last sprint.
-        await asyncio.sleep(2)
-    else:
-        await arm_machine(console, args)
-    realtime, meters = await live_window(console, args, native, server)
-    result = dict(sprints=samples, realtime=realtime)
-    if meters:
-        result["live_meters"] = meters
-    if args.steady_control:
-        # Leave the same production cycle and the normal scheduler running.
-        await asyncio.sleep(30)
-        steady, meters = await live_window(console, args, native, server)
-        result["steady"] = steady
+            await arm_factory(console, args.factory)
+            console.send("tick unfreeze")
+            await console.expect("The game is running normally")
+            # Allow the real-time scheduler to settle after the last sprint.
+            await asyncio.sleep(2)
+        else:
+            await arm_machine(console, args)
+        realtime, meters = await live_window(console, args, native, server)
+        result.update(sprints=samples, realtime=realtime)
         if meters:
-            result["steady_meters"] = meters
+            result["live_meters"] = meters
+        if args.steady_control:
+            # Leave the same production cycle and the normal scheduler running.
+            result["between"], _ = await live_window(console, args, native, server, seconds=30)
+            steady, meters = await live_window(console, args, native, server)
+            result["steady"] = steady
+            if meters:
+                result["steady_meters"] = meters
     if args.flush_control:
         # Keep the same machines and players. Charge the flush separately so
         # the two live windows show how much background work persists.
@@ -890,7 +920,7 @@ async def main():
         if args.flush_control:
             phases.extend(["flush", "after_flush"])
         if args.steady_control:
-            phases.append("steady")
+            phases.extend(["between", "steady", "post_sprint"])
         medians[name]["sprints"] = sample_medians(samples)
         for phase in phases:
             rows = [trial[phase] for trial in trials]
