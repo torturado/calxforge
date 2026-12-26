@@ -9,13 +9,55 @@
 
 CalxForge is an experimental compatibility layer for [Calcite](https://github.com/ellipog/calcite), a native Minecraft server written in [Calx](https://calxlang.com).
 
-**Our goal is to let you drop existing NeoForge mods into `mods/` and play.** We want every improvement to support more mods without requiring a new port for each one.
+The experimental **Java runtime** runs original mod JARs through NeoForge. Calcite accepts the client connection, runs the game world and saves player data. The separate **native alpha** runs a fixed reference pack using handwritten Calx plugins.
 
-## What works today
+## Run a NeoForge pack
 
-The first alpha runs a fixed set of five mods on Minecraft Java 26.4.1. Players use the regular NeoForge client with the original mods. The server runs native Calx plugins. We tested this setup with real graphical clients and deployed it on a multiplayer survival server.
+Use Linux x86-64-v2, JDK 25 on `PATH`, Python 3.11+, Bash, GNU coreutils, GNU findutils, curl, tar, patch, Clang and [Calx nightly 202612250711](https://github.com/ellipog/calx/releases/tag/v0.1.0-nightly.202612250711). The build uses `~/.calx/bin/calx` by default. Set `CALX` to an absolute compiler path to override it.
 
-The build extracts the registries, channels, configuration and recipes from a local NeoForge installation. Handwritten plugins implement the gameplay. Adding another JAR currently requires development work.
+1. Install a dedicated server using the [NeoForge 26.4.1.5-beta installer](https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.1.5-beta/neoforge-26.4.1.5-beta-installer.jar). Complete its [Minecraft EULA](https://aka.ms/MinecraftEULA) setup. Place trusted server-compatible JARs and their dependencies at the top level of `mods/`.
+2. Extract the [Calcite Linux x64 archive](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz). The build uses its `libwasmtime.so` and compiles the patched server from [pinned Calcite source](https://github.com/ellipog/calcite/tree/91e74f26bc5f43f284a43c1287693d3583b562ca).
+3. Move any existing `dist/` aside. Build from the repository root. Both inspection and compilation execute the JARs with a fresh world and default configuration.
+
+```sh
+./build.sh --runtime /path/to/neoforge-server /path/to/calcite
+```
+
+For a fresh local server, if you agree to the Minecraft EULA, run
+
+```sh
+cd dist
+printf 'eula=true\n' > eula.txt
+printf 'server-ip=127.0.0.1\nonline-mode=true\n' > server.properties
+python3 run.py
+```
+
+Connect to `localhost:25565` with Minecraft Java 26.4.1, NeoForge 26.4.1.5-beta and the matching client mods. Clients need no CalxForge installation. Use `stop` in the Calcite console to save and shut down both processes.
+
+The launcher verifies the copied JARs against `pack.json`. Rebuild after changing the pack. Keep both `dist/world/` and `dist/neoforge/` when backing up a default installation. Mods may store their own data in the NeoForge working directory, including its private world and `config/`.
+
+### Verified gameplay
+
+These checks used a regular graphical NeoForge client on loopback in offline mode. The same runtime build loaded all the mods below with their original JARs. A second protocol client tested operator permissions.
+
+| Mod | Version | Observed behavior |
+| --- | --- | --- |
+| Welcome Message with Collective | 3.0 and 9.8 | The mod sent its greeting when the player joined Calcite |
+| Server Utility Commands | 1.1.2 | Saved a home, moved away, restarted both servers and returned to the saved coordinates with `/home` |
+| XP Tome | 2.5.2 | Stored 100 XP with sneak + use, restarted both servers and retrieved all 100 XP from the same book |
+| Random Item | 1.1 | The second player could run `/getRandomItem 2 1` only while an operator. Calcite received both items in that player's inventory |
+
+### Runtime coverage
+
+The build generates plugins from a shared template for namespaces with supported blocks, block entities, items, primitive data components or recipes. It reads resolved item and block tags and compatible vanilla-format recipes from the running NeoForge server. The [network patch](calcite.patch) negotiates channels, sends synced configs and maps registry IDs by name.
+
+The [Calcite hooks](runtime.patch) forward login, logout, chat, mod commands and in-air use of mod items over a private Unix socket. [NeoForge](tools/dumper/src/com/calcite/dumper/ModRuntime.java) runs the original handlers on its server thread with a session-scoped player. Calcite applies the returned messages, chat changes, same-dimension teleports, inventory changes, nearby item drops, cooldowns and experience.
+
+The JVM has its own level. World changes, entity simulation, block interactions, machine ticks, menus, custom play packets and delayed effects are outside the bridge's current coverage. Mods that depend on those features can load with incomplete gameplay. Mixins run inside the JVM and cannot patch Calcite's native code. Custom ingredient predicates and arbitrary component codecs also require further support.
+
+## Native alpha
+
+The original alpha supports a fixed set of five mods. We tested this setup with real graphical clients and deployed it on a multiplayer survival server. The following gameplay checks apply to its native plugins.
 
 | Mod | Tested version | Verified behavior |
 | --- | --- | --- |
@@ -27,19 +69,15 @@ The build extracts the registries, channels, configuration and recipes from a lo
 
 **Known limits.** SecurityCraft support is partial. Protected furnaces and dispensers provide storage only. Team permissions, several custom recipes and some ingredient predicates are incomplete. A player in creative mode still needs ownership or operator privileges to remove protected blocks. Start with a separate world or a backup.
 
-## Build the alpha
+### Build the alpha
 
-Tested on Linux x86-64-v2 with JDK 25, Python 3, Bash, GNU coreutils, GNU findutils, curl, tar, patch, Clang and [Calx nightly 202612250711](https://github.com/ellipog/calx/releases/tag/v0.1.0-nightly.202612250711). Put JDK 25 on `PATH`. The build uses `~/.calx/bin/calx` by default. Set `CALX` to an absolute compiler path to override it.
-
-1. Install a dedicated server using the [NeoForge 26.4.1.5-beta installer](https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.1.5-beta/neoforge-26.4.1.5-beta-installer.jar). Complete the server's [Minecraft EULA](https://aka.ms/MinecraftEULA) setup. Place the five JARs above in its `mods/` directory. The build verifies the [filenames and SHA-256 checksums](mods.sha256).
-2. Extract the [Calcite Linux x64 archive](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz). The build uses its `libwasmtime.so` and compiles the patched server from [pinned Calcite source](https://github.com/ellipog/calcite/tree/91e74f26bc5f43f284a43c1287693d3583b562ca).
-3. From the repository root, pass the NeoForge server directory and the directory containing `libwasmtime.so`.
+Use the prerequisites above and place the five reference JARs in the NeoForge server's `mods/` directory. The build verifies the [filenames and SHA-256 checksums](mods.sha256).
 
 ```sh
 ./build.sh /path/to/neoforge-server /path/to/calcite
 ```
 
-The build starts a temporary NeoForge server on loopback with a fresh world and the five pinned mods. The exporter stops that server after reading its registries. Compilation then produces a standalone `dist/` directory with the patched Calcite server, five native plugins and matching network data. Move an existing `dist/` aside before rebuilding.
+This builds a standalone `dist/` with five native plugins. Use the same local setup for `eula.txt` and `server.properties`, then launch `./calcite` directly from `dist/`. The JVM runs only during the build.
 
 ## Inspect a NeoForge pack
 
@@ -51,34 +89,7 @@ With JDK 25 and the NeoForge server from step 1, you can inspect a different set
 
 NeoForge checks dependencies at startup. The command sends logs to stderr and prints JSON to stdout on success. Each loaded mod ID maps to its version, the chain of JAR filenames from outermost to innermost, and its declared dependencies. For example, `mezz_config` comes from a nested JAR in the standalone distribution. A missing required dependency fails inspection.
 
-The report describes what NeoForge loaded. Gameplay on Calcite still requires a compatible plugin. The regular build writes the same report for its five pinned mods and the platform to `dist/neoforge-data/mods.json`.
-
-## Play locally
-
-Use a fresh build for the first run. If you agree to the Minecraft EULA, run the following commands from the repository root.
-
-```sh
-cd dist
-printf 'eula=true\n' > eula.txt
-printf 'server-ip=127.0.0.1\nonline-mode=true\n' > server.properties
-./calcite
-```
-
-Wait for all five plugins to load. Connect to `localhost:25565` using Minecraft Java 26.4.1 with NeoForge 26.4.1.5-beta and the five original JARs. The exporter runs only during the build. Automatic server updates are disabled to keep the patch and plugins on matching versions.
-
-## How it works
-
-```mermaid
-flowchart TD
-    J["Five original mod JARs"] --> N["Temporary NeoForge server"]
-    N --> E["Registry and recipe exporter"]
-    E --> D["Generated data packs and network data"]
-    D --> S["Patched Calcite server"]
-    P["Native Calx gameplay plugins"] --> S
-    S <--> C["Regular NeoForge clients"]
-```
-
-The [network patch](calcite.patch) negotiates NeoForge channels and translates registry IDs by name. The [build tools](tools/) generate the data used on both sides of that mapping. The [Calx plugins](plugins/) handle events, menus, permissions and persistence.
+Both builds write this report to `dist/neoforge-data/mods.json`. Inspection verifies loading and dependencies. Test gameplay separately.
 
 ## Roadmap
 
@@ -86,12 +97,10 @@ The [network patch](calcite.patch) negotiates NeoForge channels and translates r
 - [x] Synchronize custom registries, blocks, items and recipes for the reference pack
 - [x] Verify gameplay and persistence across server restarts
 - [x] Inspect installed server mods and check dependencies with NeoForge
-- [ ] Generate a playable pack for a new mod from its data and registries
+- [x] Generate a playable pack for a new mod from its data and registries
 - [ ] Generalize data component codecs and network payload handling
-- [ ] Execute Java mod behavior through a shared compatibility runtime
-- [ ] Implement the NeoForge API surface and investigate Mixin support
-
-Our milestone for automatic compatibility is a previously untested mod passing a gameplay and restart check without any mod-specific code changes.
+- [x] Execute Java mod behavior through a shared compatibility runtime
+- [ ] Synchronize world interactions and extend NeoForge event coverage
 
 ## License
 

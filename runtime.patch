@@ -1,0 +1,279 @@
+--- a/src/server/network.calx
++++ b/src/server/network.calx
+@@ -6,6 +6,9 @@
+ /// `ServerGamePacketListenerImpl` and `PlayerList` do, with players' chat as they handle it.
+ module server.network
+
++import protocol.configuration.{ClientboundRegistryData}
++import server.runtime.{ModResult, add_roots, mod_event}
++
+ import server.address_limit.{LatelyNamed, is_public}
+ import server.neoforge.{NeoForgeData, frozen_mapping}
+ import server.profile_cache.{ProfileCache}
+@@ -1010,6 +1013,8 @@
+     registry_configuring: bool = false
+     registry_join_waiting: bool = false
+     neoforge_stage: u8 = 0
++    mod_commands: List<String> = []
++    mod_level: i32? = none
+     neoforge_query: List<u8> = []
+     pending_plugin_pack: PluginPackUpdate? = none
+     debug_info: ClientDebugInfo = ClientDebugInfo()
+@@ -37044,20 +37049,15 @@
+         con.neoforge_query.clear()
+         con.neoforge_stage = 0
+         let nf = self.neoforge.ensure_loaded()
+-        if not nf {
+-            self.send_opening(mut con)
+-            con.tasks = [Task.SynchronizeRegistries]
+-        } else {
+-            con.tasks = [Task.NeoForgeInit, Task.SynchronizeRegistries, Task.NeoForgePost]
++        if not nf or variable("CALXFORGE_SOCKET") == none {
++            self.disconnect(mut con, Component.literal("NeoForge unavailable. Start Calcite with run.py."))
++            return
+         }
++        con.tasks = [Task.NeoForgeInit, Task.SynchronizeRegistries, Task.NeoForgePost]
+         // Plugins' channels are announced, and their tasks run once the registries are synced
+         // (CAL-1565).
+         if self.net_hooks.active() {
+             con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+-            if not nf {
+-                self.net_hooks.begin_configuration(mut con.hooks)
+-                self.flush_hooks(mut con)
+-            }
+             if self.net_hooks.has_tasks() {
+                 con.tasks.push(Task.Plugins)
+             }
+@@ -37100,6 +37100,12 @@
+                     _ = self.finish_task(mut con, Task.NeoForgePost)
+                     return
+                 }
++                for i in 0..self.neoforge.dynamic_registries.len() {
++                    var packet = Writer.new()
++                    packet.varint(ClientboundRegistryData.id(State.Configuration))
++                    packet.raw(self.neoforge.dynamic_registries[i].copy())
++                    self.send_bytes_as(mut con, packet.into_bytes(), true)
++                }
+                 con.neoforge_stage = 10
+                 self.send_nf_payload(mut con, "c", "version", [1u8, 1u8])
+             },
+@@ -38262,11 +38268,78 @@
+         }
+     }
+
++    fn dispatch_mod(mut self, con: mut Connection, event: String, text: String) -> ModResult? {
++        let socket = variable("CALXFORGE_SOCKET") else return none
++        let p = con.profile.copy() else return none
++        var w = Writer.new()
++        w.string(event, 16)
++        w.uuid(p.id)
++        w.i64(i64.wrap(con.accepted))
++        w.string(p.name, 16)
++        w.i32(con.player.level)
++        w.string(self.world.dims[con.player.dim].id.to_string(), 32767)
++        w.f64(con.player.x)
++        w.f64(con.player.y)
++        w.f64(con.player.z)
++        w.f32(con.player.y_rot)
++        w.f32(con.player.x_rot)
++        w.string(text, 32767)
++        w.i32(con.player.mode.id())
++        w.bool(con.player.shift)
++        w.i32(con.player.status.xp_level)
++        w.f32(con.player.status.xp_progress)
++        w.i32(con.player.status.xp_total)
++        w.i32(con.player.selected)
++        for slot in 0..PLAYER_SLOTS {
++            let item = con.player.inventory.slot(player_slot_id(slot), con.player.selected)
++            w.bool(item != none)
++            if let stack = item { w.nbt(stack) }
++        }
++        let items = self.packet_items.copy() else return none
++        if w.problem() != none { return none }
++        let result = mod_event(socket, w.into_bytes(), items) else {
++            self.logs.push(Entry.error("NeoForge {event} failed for {player_name(con)}"))
++            if event != "leave" { self.system_message(mut con, Component.literal("NeoForge event failed").colored("red")) }
++            return none
++        }
++        // Apply only fully decoded and saveable inventory changes.
++        if con.player.status.xp_level != result.xp_level or con.player.status.xp_progress != result.xp_progress or con.player.status.xp_total != result.xp_total {
++            con.player.status.xp_level = result.xp_level
++            con.player.status.xp_progress = result.xp_progress
++            con.player.status.xp_total = result.xp_total
++            con.player.status.sent_xp = -1
++        }
++        for (slot, stack) in result.slots {
++            let id = player_slot_id(slot)
++            if id == con.player.selected { hand_moving(mut con) }
++            con.player.inventory.set_slot(id, con.player.selected, stack.copy())
++        }
++        if event != "leave" {
++            if result.changed != 0 { self.sync_inventory_changes(mut con, result.changed) }
++            for drop in result.drops { self.drop_unfit(mut con, drop) }
++            for (group, ticks) in result.cooldowns { self.add_cooldown(mut con, group, ticks) }
++            for (overlay, message) in result.messages {
++                self.send(mut con, ClientboundSystemChat { content: message.copy(), overlay: overlay }, State.Play)
++            }
++            if let (x, y, z, yaw, pitch) = result.move_to {
++                self.teleport(mut con, x, y, z, yaw, pitch)
++            }
++        }
++        return some(result)
++    }
++
+     fn send_commands(mut self, con: mut Connection, force: bool = true, attempt: String? = none, suggesting: bool = false, polling: bool = false) {
+         if self.permission_cleanup_pending and attempt != none { self.expire_provider_changes(mut con) }
+         self.sync_command_registry()
+         let provider = if let d = self.driver.value { d.host.bindings.permissions != none } else { false }
+         let level = con.player.level
++        if con.mod_level != none and con.mod_level != some(level) {
++            con.mod_commands.clear()
++            if let mods = self.dispatch_mod(mut con, "commands", "") {
++                con.mod_commands = mods.commands.copy()
++                con.mod_level = some(level)
++            }
++        }
+         if not provider {
+             if self.plugin_commands != none {
+                 let player = plugin_player(con)
+@@ -38289,7 +38362,11 @@
+                 con.command_grants.clear()
+                 con.command_access = none
+                 let features = self.world_features()
+-                if self.dry != none {
++                if not con.mod_commands.is_empty() {
++                    var merged = full_tree_for(features)
++                    con.mod_commands = add_roots(mut merged, con.mod_commands)
++                    self.send(mut con, command_packet(merged, level), State.Play)
++                } else if self.dry != none {
+                     let commands = tree(level, features)
+                     self.send(mut con, commands, State.Play)
+                 } else {
+@@ -47251,6 +47328,15 @@
+         if let p = con.profile {
+             self.rpc_notify("players/joined", some(player_json(Named { id: p.id, name: p.name.copy() })))
+         }
++        if variable("CALXFORGE_SOCKET") != none {
++            let mods = self.dispatch_mod(mut con, "join", "") else {
++                self.disconnect(mut con, Component.literal("NeoForge login failed"))
++                return false
++            }
++            con.mod_level = some(con.player.level)
++            con.mod_commands = mods.commands.copy()
++            if not con.mod_commands.is_empty() { self.send_commands(mut con) }
++        }
+         con.out.flush_now()
+         return true
+     }
+@@ -126562,8 +126648,16 @@
+                 }
+             },
+         }
+-        self.put_conn(slot, con)
+         var ran = false
++        if let (line, signed) = run.take() {
++            let root = if let (first, _) = line.split_once(" ") { first } else { line.copy() }
++            if con.mod_commands.contains(root) {
++                ran = self.dispatch_mod(mut con, "command", line) != none
++            } else {
++                run = some((line, signed))
++            }
++        }
++        self.put_conn(slot, con)
+         if let (text, signed) = run {
+             if let original = self.player_source(slot) {
+                 var source = original
+@@ -149389,7 +149483,13 @@
+
+     fn deliver_chat(mut self, con: mut Connection, message: ChatMessage, force_mask: bool, excluded: Set<u64>, relay: bool) {
+         if not relay {
+-            self.broadcast_chat(mut con, message, force_mask, excluded)
++            var replacement: Component? = none
++            if con.mod_level != none {
++                let mods = self.dispatch_mod(mut con, "chat", message.body.content) else return
++                if mods.cancelled { return }
++                replacement = mods.replacement.copy()
++            }
++            self.broadcast_chat(mut con, message, force_mask, excluded, replacement)
+             return
+         }
+         // A plugin may have gone away while handling player_chat. Never carry a
+@@ -149450,7 +149550,7 @@
+     // it: logged, as not secure unless it's signed and hasn't expired, then sent as
+     // `minecraft:chat`, from the player's name, to each player who shows all chat, the sender
+     // too.
+-    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage, force_mask: bool, excluded: Set<u64>) {
++    fn broadcast_chat(mut self, con: mut Connection, message: ChatMessage, force_mask: bool, excluded: Set<u64>, replacement: Component?) {
+         var found: GameProfile? = none
+         if let p = con.profile {
+             found = some(p.copy())
+@@ -149472,7 +149572,7 @@
+         let filtering = force_mask or con.information.text_filtering_enabled
+         let skip_sender = not excluded.is_empty() and excluded.contains(plugin_player(con))
+         var fully = false
+-        if message.signature == none and message.body.last_seen.is_empty() {
++        if replacement == none and message.signature == none and message.body.last_seen.is_empty() {
+             let pid = ClientboundPlayerChat.id(State.Play)
+             var pid_w = Writer.new()
+             pid_w.varint(pid)
+@@ -149631,12 +149731,16 @@
+                 var other = self.take_conn(i) else continue
+                 let filtered = filtering or other.information.text_filtering_enabled
+                 if excluded.is_empty() or not excluded.contains(plugin_player(other)) {
+-                    self.player_chat_filtered(mut other, message, none, chat, filtered)
++                    let content: Component? = if filtered and message.filter_mask != FilterMask.PassThrough { none } else { replacement.copy() }
++                    self.player_chat_filtered(mut other, message, content, chat, filtered)
+                 }
+                 self.put_conn(i, other)
+                 fully = fully or (filtered and message.filter_mask == FilterMask.FullyFiltered)
+             }
+-            if not skip_sender { self.player_chat(mut con, message, chat) }
++            if not skip_sender {
++                if replacement == none { self.player_chat(mut con, message, chat) }
++                else { self.player_chat_shown(mut con, message, replacement, chat) }
++            }
+         }
+         if fully {
+             self.system_message(mut con, Component.translatable("chat.filtered_full", []))
+@@ -155422,6 +155526,12 @@
+         let held = still_held(con, hand, before) else return
+         let d = con.player.dim
+         let item = stack_item(some(held.copy()))
++        if con.mod_level != none and not item.starts_with("minecraft:") {
++            let event = if hand == 0 { String("use_main") } else { String("use_off") }
++            if self.dispatch_mod(mut con, event, "") == none { self.send_inventory(mut con) }
++            self.use_ends = true
++            return
++        }
+         // Thrown items keep the stack directly in their entity compound.
+         if not self.can_drop(held) {
+             for thrown in [
+@@ -166404,6 +166514,10 @@
+     }
+
+     fn take_out_with(mut self, con: mut Connection, goodbye: bool, journal_fresh: bool) -> bool {
++        if con.mod_level != none {
++            con.mod_level = none
++            _ = self.dispatch_mod(mut con, "leave", "")
++        }
+         self.tracked_menu_gone(mut con)
+         self.drop_rank(mut con)
+         con.mining_origin = none
+@@ -180283,7 +180397,7 @@
+         message.signature = some(signature.copy())
+         message.filter_mask = FilterMask.PartiallyFiltered([15])
+         let pending = server.connections[viewers[0]]!.value!.player.last_seen.tracked_count()
+-        server.broadcast_chat(mut sender, message, false, excluded)
++        server.broadcast_chat(mut sender, message, false, excluded, none)
+         let kept = server.take_conn(viewers[1])!
+         let skipped = server.take_conn(viewers[0])!
+         assert(kept.player.next_chat_index == 6 and kept.player.last_seen.tracked_count() == pending + 1)
+@@ -180375,7 +180489,7 @@
+     message.index = 7
+     message.signature = some(MessageSignature { bytes: String("a").repeat(256).to_bytes() })
+     sender.carried.captured.clear()
+-    server.broadcast_chat(mut sender, message, false, Set<u64>())
++    server.broadcast_chat(mut sender, message, false, Set<u64>(), none)
+     var reader = Reader.new(sender.carried.captured[0].copy())
+     assert(reader.varint()! == ClientboundPlayerChat.id(State.Play))
+     let chat = ClientboundPlayerChat.read(mut reader)!

@@ -1,0 +1,134 @@
+/// Private, synchronous event channel to the local NeoForge server thread.
+module server.runtime
+
+import chat.component.{Component}
+import command.dispatcher.{Node, Tree}
+import nbt.tag.{Accounter, Tag}
+import plugin.host.{PLAYER_SLOTS}
+import protocol.wire.{DecodeError, Reader, Writer}
+import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
+import std.net.{Event, Net}
+import std.time.{Instant}
+
+pub struct ModResult {
+    pub cancelled: bool = false
+    pub replacement: Component? = none
+    pub commands: List<String> = []
+    pub messages: List<(bool, Component)> = []
+    pub move_to: (f64, f64, f64, f32, f32)? = none
+    pub changed: u64 = 0
+    pub slots: List<(u32, Tag?)> = []
+    pub drops: List<Tag> = []
+    pub cooldowns: List<(String, i32)> = []
+    pub xp_level: i32 = 0
+    pub xp_progress: f32 = 0.0f32
+    pub xp_total: i32 = 0
+}
+
+fn stack(r: mut Reader, items: ItemCodecs, depth: i32) -> Tag ! DecodeError {
+    let raw = try r.nbt(Accounter.with_quota(2097152))
+    let value = items.stack(raw, false) else fail DecodeError { message: "Invalid mod item" }
+    if not items.fits_in_save(value, depth) { fail DecodeError { message: "Mod item exceeds save limit" } }
+    return value
+}
+
+fn decode(data: own List<u8>, items: ItemCodecs) -> ModResult ! DecodeError {
+    var r = Reader.new(data)
+    var result = ModResult { cancelled: try r.bool() }
+    if try r.bool() { result.replacement = some(try Component.read(mut r)) }
+    let count = try r.count(4096)
+    for _ in 0..count { result.commands.push(try r.string(32767)) }
+    let messages = try r.count(256)
+    for _ in 0..messages {
+        let overlay = try r.bool()
+        result.messages.push((overlay, try Component.read(mut r)))
+    }
+    if try r.bool() {
+        let x = try r.f64()
+        let y = try r.f64()
+        let z = try r.f64()
+        let yaw = try r.f32()
+        let pitch = try r.f32()
+        if not (x.abs() <= 30000000.0 and z.abs() <= 30000000.0 and y.abs() <= 20000000.0 and yaw.is_finite() and pitch.is_finite()) {
+            fail DecodeError { message: "Invalid mod teleport" }
+        }
+        result.move_to = some((x, y, z, yaw, pitch))
+    }
+    result.changed = u64.wrap(try r.i64())
+    if result.changed >> u64(PLAYER_SLOTS) != 0 { fail DecodeError { message: "Invalid inventory slot" } }
+    for slot in 0..PLAYER_SLOTS {
+        if result.changed & (1u64 << u64(slot)) == 0 { continue }
+        var value: Tag? = none
+        if try r.bool() { value = some(try stack(mut r, items, PLAYER_STACK_DEPTH)) }
+        result.slots.push((slot, value))
+    }
+    let drops = try r.count(256)
+    for _ in 0..drops { result.drops.push(try stack(mut r, items, ENTITY_ITEM_DEPTH)) }
+    result.xp_level = try r.i32()
+    result.xp_progress = try r.f32()
+    result.xp_total = try r.i32()
+    if result.xp_level < 0 or result.xp_total < 0 or not (result.xp_progress >= 0.0f32 and result.xp_progress <= 1.0f32) {
+        fail DecodeError { message: "Invalid experience" }
+    }
+    let cooldowns = try r.count(256)
+    for _ in 0..cooldowns {
+        let group = try r.string(32767)
+        let ticks = try r.i32()
+        if ticks < 0 { fail DecodeError { message: "Negative cooldown" } }
+        result.cooldowns.push((group, ticks))
+    }
+    if r.left() != 0 { fail DecodeError { message: "Unexpected bytes in mod response" } }
+    return result
+}
+
+fn exchange(net: Net, socket: String, data: List<u8>) -> List<u8>? {
+    let ok(conn) = net.connect_local(socket) else return none
+    var size = Writer.new()
+    size.i32(i32.wrap(data.len()))
+    net.write(conn, size.into_bytes())
+    net.write(conn, data)
+    var events = List<Event>()
+    var response = List<u8>()
+    let start = unsafe { Instant.now() }
+    loop {
+        let elapsed = unsafe { Instant.now() }.nanos_since(start) / 1000000
+        if elapsed >= 2500 { return none }
+        net.poll(2500 - i64.wrap(elapsed), mut events)
+        for event in events {
+            match event {
+                Event.Received(_) => {
+                    _ = net.read(conn, mut response)
+                    if response.len() > 1048576 { return none }
+                },
+                Event.Closed(_) => return some(response),
+                _ => {},
+            }
+        }
+    }
+}
+
+pub fn mod_event(socket: String, data: List<u8>, items: ItemCodecs) -> ModResult? {
+    if data.len() > 2097152 { return none }
+    let ok(net) = Net.new() else return none
+    let result = exchange(net, socket, data)
+    net.free()
+    let bytes = result else return none
+    let ok(decoded) = decode(bytes, items) else return none
+    return some(decoded)
+}
+
+// The JVM owns argument parsing. Never shadow an existing Calcite command.
+pub fn add_roots(t: mut Tree, roots: List<String>) -> List<String> {
+    var existing = Set<String>()
+    for i in t.nodes[0].children { existing.insert(t.nodes[i].name.copy()) }
+    var added = List<String>()
+    for name in roots {
+        if existing.contains(name) { continue }
+        var literal = Node.literal("", true, 0)
+        literal.name = name.copy()
+        let root = t.add(0, literal)
+        _ = t.add(root, Node.argument("arguments", "greedy_string", [], true))
+        added.push(name.copy())
+    }
+    return added
+}

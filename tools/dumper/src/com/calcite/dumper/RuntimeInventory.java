@@ -1,0 +1,67 @@
+package com.calcite.dumper;
+
+import com.mojang.serialization.DynamicOps;
+import java.util.ArrayList;
+import java.util.List;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.ItemStack;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+
+/** Transfer by registry name and component NBT. Numeric IDs belong to each server. */
+final class RuntimeInventory {
+    private static final int SLOT_COUNT = 41; // 36 storage, four armor, offhand
+    private static final ScopedValue<RuntimeInventory> ACTIVE = ScopedValue.newInstance();
+    private final List<ItemStack> before = new ArrayList<>(SLOT_COUNT);
+    private final List<ItemStack> drops = new ArrayList<>();
+    private final DynamicOps<Tag> ops;
+    private final ServerPlayer player;
+
+    RuntimeInventory(ServerPlayer player, FriendlyByteBuf in) {
+        this.player = player;
+        ops = player.level().registryAccess().createSerializationContext(NbtOps.INSTANCE);
+        var inventory = player.getInventory();
+        int selected = in.readInt();
+        var quota = NbtAccounter.defaultQuota();
+        for (int slot = 0; slot < SLOT_COUNT; slot++) {
+            before.add(in.readBoolean() ? in.readWithCodec(ops, ItemStack.CODEC, quota) : ItemStack.EMPTY);
+        }
+        inventory.setSelectedSlot(selected);
+        for (int slot = 0; slot < SLOT_COUNT; slot++) inventory.setItem(slot, before.get(slot).copy());
+    }
+
+    // Overflow from synchronous player actions belongs in Calcite.
+    void captureDrops(Runnable action) {
+        ScopedValue.where(ACTIVE, this).run(action);
+    }
+
+    static void captureDrop(EntityJoinLevelEvent event) {
+        if (!ACTIVE.isBound() || event.loadedFromDisk() || !(event.getEntity() instanceof ItemEntity item)) return;
+        var active = ACTIVE.get();
+        if (event.getLevel() == active.player.level() && item.distanceToSqr(active.player) <= 4) {
+            active.drops.add(item.getItem().copy());
+            event.setCanceled(true);
+        }
+    }
+
+    void writeChanges(FriendlyByteBuf out) {
+        var inventory = player.getInventory();
+        long mask = 0;
+        for (int slot = 0; slot < SLOT_COUNT; slot++) {
+            if (!ItemStack.matches(before.get(slot), inventory.getItem(slot))) mask |= 1L << slot;
+        }
+        out.writeLong(mask);
+        for (int slot = 0; slot < SLOT_COUNT; slot++) {
+            if ((mask & (1L << slot)) == 0) continue;
+            var stack = inventory.getItem(slot);
+            out.writeBoolean(!stack.isEmpty());
+            if (!stack.isEmpty()) out.writeWithCodec(ops, ItemStack.CODEC, stack);
+        }
+        out.writeVarInt(drops.size());
+        for (var drop : drops) out.writeWithCodec(ops, ItemStack.CODEC, drop);
+    }
+}

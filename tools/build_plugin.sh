@@ -2,11 +2,19 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 NAME="$1"
-case "$NAME" in
-    gravestone|constructionstick|securitycraft|mezz_config|jei) ;;
-    *) echo "Unknown plugin: $NAME" >&2; exit 1 ;;
-esac
-PDIR="$ROOT/plugins/$NAME"
+if [[ -f "$ROOT/runtime-plugins.txt" ]]; then
+    [[ "$NAME" =~ ^[a-z][a-z0-9_-]{0,63}$ ]] && grep -Fxq -- "$NAME" "$ROOT/runtime-plugins.txt" || {
+        echo "Unknown runtime plugin: $NAME" >&2
+        exit 1
+    }
+    PDIR="$ROOT/runtime-plugins/$NAME"
+else
+    case "$NAME" in
+        gravestone|constructionstick|securitycraft|mezz_config|jei) ;;
+        *) echo "Unknown plugin: $NAME" >&2; exit 1 ;;
+    esac
+    PDIR="$ROOT/plugins/$NAME"
+fi
 mkdir -p "$ROOT/dist/plugins"
 WORK=$(mktemp -d "$ROOT/dist/.build-$NAME.XXXXXXXX")
 trap 'rm -rf -- "$WORK"' EXIT

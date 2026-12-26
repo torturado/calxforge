@@ -2,14 +2,19 @@
 # Build the source distribution against a local, installed NeoForge server.
 set -euo pipefail
 
-if [[ $# != 2 || ( $1 == --* && $1 != --inspect ) ]]; then
+mode=alpha
+if [[ ${1:-} == --runtime ]]; then
+    mode=runtime
+    shift
+fi
+if [[ $# != 2 || ( $1 == --* && ( $1 != --inspect || $mode != alpha ) ) ]]; then
     echo "Usage: ./build.sh NEOFORGE_SERVER_DIR CALCITE_LINUX_X64_DIR
+       ./build.sh --runtime NEOFORGE_SERVER_DIR CALCITE_LINUX_X64_DIR
        ./build.sh --inspect NEOFORGE_SERVER_DIR" >&2
     exit 2
 fi
-inspect=false
 if [[ $1 == --inspect ]]; then
-    inspect=true
+    mode=inspect
     shift
 fi
 reference=$(realpath "$1")
@@ -27,7 +32,7 @@ grep -Eq '^eula=true[[:space:]]*$' "$reference/eula.txt" || {
     echo "Complete EULA setup in your NeoForge server first" >&2
     exit 1
 }
-if ! $inspect; then
+if [[ $mode != inspect ]]; then
     runtime=$(realpath "$2")
     [[ -x "$calx" ]] || { echo "Set CALX to the Calx compiler path" >&2; exit 1; }
     [[ -s "$runtime/libwasmtime.so" ]] || { echo "Missing libwasmtime.so in $runtime" >&2; exit 1; }
@@ -41,7 +46,7 @@ mkdir -p reference/mods classes
 cp "$reference/eula.txt" reference/
 cp -R --reflink=auto "$reference/libraries" reference/
 
-if $inspect; then
+if [[ $mode != alpha ]]; then
     find "$reference/mods/" -maxdepth 1 -iname '*.jar' -xtype f -exec cp -t reference/mods/ -- {} +
     [[ ! -e reference/mods/calxforge-export.jar ]] || { echo "Reserved JAR name: calxforge-export.jar" >&2; exit 1; }
 else
@@ -63,9 +68,9 @@ javac -proc:none --release 25 -cp "$patched:$universal:$classpath" -d classes "$
 jar --create --file reference/mods/calxforge-export.jar -C classes . -C "$root/tools/dumper/res" .
 (
     cd reference
-    timeout --kill-after=20 240 java -Xmx2G -Dcalxforge.inspect="$inspect" "@$loader/unix_args.txt" nogui </dev/null >&2
+    timeout --kill-after=20 240 java -Xmx2G "-Dcalxforge.$mode=true" "@$loader/unix_args.txt" nogui </dev/null >&2
 )
-if $inspect; then
+if [[ $mode == inspect ]]; then
     cat neoforge-data/mods.json
     exit 0
 fi
@@ -73,8 +78,12 @@ fi
 mkdir -p calcite-src dist/plugins
 cp -R "$root/plugins" "$root/tools" .
 cp "$runtime/libwasmtime.so" dist/
-python3 tools/gen_plugins_data.py "$universal"
-python3 tools/build_neoforge_data.py
+opts=()
+if [[ $mode == runtime ]]; then
+    opts+=(--runtime)
+fi
+python3 tools/gen_plugins_data.py "$universal" "${opts[@]}"
+python3 tools/build_neoforge_data.py "${opts[@]}"
 
 curl --fail --location --retry 3 --silent --show-error \
     "https://codeload.github.com/ellipog/calcite/tar.gz/$commit" -o calcite.tar.gz
@@ -83,11 +92,26 @@ tar -xzf calcite.tar.gz -C calcite-src --strip-components=1
 (
     cd calcite-src
     patch --batch -p1 < "$root/calcite.patch"
+    if [[ $mode == runtime ]]; then
+        cp "$root/tools/runtime.calx" src/server/
+        patch --batch -p1 < "$root/runtime.patch"
+    fi
     "$calx" build --release --cpu x86-64-v2 src/calcite.calx -o "$work/dist/calcite"
 )
-for plugin in gravestone constructionstick securitycraft mezz_config jei; do
-    tools/build_plugin.sh "$plugin"
-done
+if [[ $mode == runtime ]]; then
+    while read -r plugin; do
+        tools/build_plugin.sh "$plugin"
+    done < runtime-plugins.txt
+    mkdir dist/neoforge
+    mv reference/{libraries,mods,config,eula.txt} dist/neoforge/
+    printf 'server-ip=127.0.0.1\nserver-port=0\nuse-native-transport=false\npause-when-empty-seconds=-1\nview-distance=2\nsimulation-distance=2\n' >dist/neoforge/server.properties
+    cp tools/run.py dist/
+    python3 dist/run.py --seal
+else
+    for plugin in gravestone constructionstick securitycraft mezz_config jei; do
+        tools/build_plugin.sh "$plugin"
+    done
+fi
 cp calcite-src/{LICENSE,NOTICE,THIRD_PARTY.txt} dist/
 cp "$root/LICENSE" dist/CALXFORGE-LICENSE
 # Keep the patched server on the same revision as its plugins.
