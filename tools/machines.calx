@@ -1,0 +1,98 @@
+/// Native mod block entities. The Java worker runs the original ticker, while Calcite
+/// owns both the block entity's save data and the inventory feeding it.
+module server.machines
+
+import nbt.tag.{Accounter, Tag}
+import protocol.wire.{DecodeError, Reader, Writer}
+import server.runtime.{read_block_data, worker_call}
+import world.pos.{BlockPos}
+import worldgen.facts.{Facts}
+
+pub struct MachineOffer {
+    pub hopper: BlockPos
+    pub face: i32
+    pub slot: usize
+    pub one: Tag
+    pub rest: Tag?
+}
+
+pub struct MachineResult {
+    pub accepted: bool
+    pub saved: JavaHashMap<String, Tag>
+    pub client: JavaHashMap<String, Tag>
+    pub state: u32
+}
+
+fn write_pos(w: mut Writer, pos: BlockPos) {
+    w.i32(pos.x)
+    w.i32(pos.y)
+    w.i32(pos.z)
+}
+
+pub fn level_tick(socket: String, dimension: String, time: i64, before: bool) -> bool {
+    var w = Writer.new()
+    w.string("level_tick", 16)
+    w.string(dimension, 32767)
+    w.i64(time)
+    w.bool(before)
+    if w.problem() != none { return false }
+    let bytes = worker_call(socket, w.into_bytes()) else return false
+    return bytes.len() == 1 and bytes[0] == 1
+}
+
+pub fn unload_machine(socket: String, dimension: String, pos: BlockPos) -> bool {
+    var w = Writer.new()
+    w.string("machine_unload", 16)
+    w.string(dimension, 32767)
+    write_pos(mut w, pos)
+    if w.problem() != none { return false }
+    let bytes = worker_call(socket, w.into_bytes(), 250) else return false
+    return bytes.len() == 1 and bytes[0] == 1
+}
+
+fn decode(data: own List<u8>, f: Facts, state: u32, before: JavaHashMap<String, Tag>) -> MachineResult ! DecodeError {
+    var r = Reader.new(data)
+    let accepted = try r.u8()
+    let (saved, update) = try read_block_data(mut r)
+    for key in ["id", "x", "y", "z"] {
+        if not before.contains(key) or not saved.contains(key) or saved[key] != before[key] {
+            fail DecodeError { message: "Machine identity changed" }
+        }
+    }
+    let client = update ?? JavaHashMap<String, Tag>()
+    let changed = try r.nbt(Accounter.with_quota(2097152))
+    var next = state
+    if changed != Tag.End {
+        let ok(value) = f.codec.decode_full(changed) else fail DecodeError { message: "Invalid machine state" }
+        if f.block(value) != f.block(state) or not f.has_block_entity(value) or f.codec.encode_full(value) != changed {
+            fail DecodeError { message: "Invalid machine block or properties" }
+        }
+        next = value
+    }
+    if r.left() != 0 or accepted > 1 { fail DecodeError { message: "Invalid machine response" } }
+    return MachineResult { accepted: accepted == 1, saved: saved, client: client, state: next }
+}
+
+/// Only a transport failure pauses other calls for this tick. Invalid replies are local
+/// to the machine that produced them.
+pub fn machine_tick(socket: String, dimension: String, time: i64, pos: BlockPos, f: Facts, state: u32,
+                    saved: JavaHashMap<String, Tag>, power: i32, offer: MachineOffer?, timeout: u64) -> MachineResult? ! DecodeError {
+    var w = Writer.new()
+    w.string("machine", 16)
+    w.string(dimension, 32767)
+    w.i64(time)
+    write_pos(mut w, pos)
+    w.nbt(f.codec.encode_full(state))
+    w.nbt(Tag.Compound(saved.copy()))
+    w.u8(u8.wrap(power))
+    w.bool(offer != none)
+    if let input = offer {
+        w.varint(input.face)
+        w.nbt(input.one)
+    }
+    if w.problem() != none or w.len() > 2097152 { fail DecodeError { message: "Invalid machine frame" } }
+    let bytes = worker_call(socket, w.into_bytes(), timeout) else return none
+    let result = try decode(bytes, f, state, saved)
+    if result.accepted and offer == none { fail DecodeError { message: "Machine accepted an absent item" } }
+    return some(result)
+}

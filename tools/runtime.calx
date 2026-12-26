@@ -3,12 +3,51 @@ module server.runtime
 
 import chat.component.{Component}
 import command.dispatcher.{Node, Tree}
-import nbt.tag.{Accounter, Tag}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag}
 import plugin.host.{PLAYER_SLOTS}
+import protocol.common.{ServerboundCustomPayload}
+import protocol.play.{ServerboundContainerClick, ServerboundUseItemOn}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
+import std.env.{variable}
 import std.net.{Event, Net}
 import std.time.{Instant}
+
+pub struct ModMenu {
+    pub id: i32
+    pub dim: usize
+    pub hit: ServerboundUseItemOn
+    pub block: u32
+    pub created: i64?
+}
+
+/// A fresh block snapshot accompanies each interaction and menu action.
+pub struct BlockInteraction {
+    pub hit: ServerboundUseItemOn
+    pub state: Tag
+    pub entity: Tag?
+    pub click: ServerboundContainerClick? = none
+    pub payload: ServerboundCustomPayload? = none
+}
+
+impl BlockInteraction {
+    pub fn write(self, w: mut Writer) {
+        w.varint(self.hit.hand)
+        w.varint(self.hit.direction)
+        w.i32(self.hit.pos.x)
+        w.i32(self.hit.pos.y)
+        w.i32(self.hit.pos.z)
+        w.f32(self.hit.cursor_x)
+        w.f32(self.hit.cursor_y)
+        w.f32(self.hit.cursor_z)
+        w.bool(self.hit.inside)
+        w.bool(self.hit.border)
+        w.nbt(self.state)
+        if let entity = self.entity { w.nbt(entity) } else { w.u8(0) }
+        if let click = self.click { click.write(mut w) }
+        if let payload = self.payload { payload.write(mut w) }
+    }
+}
 
 pub struct ModResult {
     pub cancelled: bool = false
@@ -19,10 +58,15 @@ pub struct ModResult {
     pub changed: u64 = 0
     pub slots: List<(u32, Tag?)> = []
     pub drops: List<Tag> = []
+    pub orbs: List<(f64, f64, f64, i32)> = []
     pub cooldowns: List<(String, i32)> = []
     pub xp_level: i32 = 0
     pub xp_progress: f32 = 0.0f32
     pub xp_total: i32 = 0
+    pub menu: i32 = 0
+    pub saved: JavaHashMap<String, Tag>? = none
+    pub shown: JavaHashMap<String, Tag>? = none
+    pub packets: List<List<u8>> = []
 }
 
 fn stack(r: mut Reader, items: ItemCodecs, depth: i32) -> Tag ! DecodeError {
@@ -30,6 +74,22 @@ fn stack(r: mut Reader, items: ItemCodecs, depth: i32) -> Tag ! DecodeError {
     let value = items.stack(raw, false) else fail DecodeError { message: "Invalid mod item" }
     if not items.fits_in_save(value, depth) { fail DecodeError { message: "Mod item exceeds save limit" } }
     return value
+}
+
+/// The chunk stores the client update one level deeper than the saved block entity.
+pub fn read_block_data(r: mut Reader) -> (JavaHashMap<String, Tag>, JavaHashMap<String, Tag>?) ! DecodeError {
+    let entity = try r.nbt(Accounter.with_quota(2097152))
+    let update = try r.nbt(Accounter.with_quota(2097152))
+    if not entity.fits_depth(MAX_DEPTH - 2) or not update.fits_depth(MAX_DEPTH - 3) {
+        fail DecodeError { message: "Block entity exceeds chunk save depth" }
+    }
+    let Tag.Compound(saved) = entity else fail DecodeError { message: "Expected block entity data" }
+    let client = match update {
+        Tag.Compound(fields) => some(fields.copy()),
+        Tag.End => none,
+        _ => fail DecodeError { message: "Invalid block entity update" },
+    }
+    return (saved, client)
 }
 
 fn decode(data: own List<u8>, items: ItemCodecs) -> ModResult ! DecodeError {
@@ -64,6 +124,20 @@ fn decode(data: own List<u8>, items: ItemCodecs) -> ModResult ! DecodeError {
     }
     let drops = try r.count(256)
     for _ in 0..drops { result.drops.push(try stack(mut r, items, ENTITY_ITEM_DEPTH)) }
+    let native = variable("CALXFORGE_NATIVE") == some(String("1"))
+    if native {
+        let orbs = try r.count(256)
+        for _ in 0..orbs {
+            let x = try r.f64()
+            let y = try r.f64()
+            let z = try r.f64()
+            let value = try r.varint()
+            if not (x.abs() <= 30000000.0 and z.abs() <= 30000000.0 and y.abs() <= 20000000.0 and value > 0) {
+                fail DecodeError { message: "Invalid experience orb" }
+            }
+            result.orbs.push((x, y, z, value))
+        }
+    }
     result.xp_level = try r.i32()
     result.xp_progress = try r.f32()
     result.xp_total = try r.i32()
@@ -77,11 +151,26 @@ fn decode(data: own List<u8>, items: ItemCodecs) -> ModResult ! DecodeError {
         if ticks < 0 { fail DecodeError { message: "Negative cooldown" } }
         result.cooldowns.push((group, ticks))
     }
+    if native {
+        result.menu = try r.varint()
+        if result.menu < 0 or result.menu > 100 { fail DecodeError { message: "Invalid mod menu" } }
+        if try r.bool() {
+            let (saved, client) = try read_block_data(mut r)
+            result.saved = some(saved)
+            result.shown = client
+        }
+        let packets = try r.count(512)
+        for _ in 0..packets {
+            let packet = try r.byte_array_in_left()
+            if packet.is_empty() { fail DecodeError { message: "Empty mod packet" } }
+            result.packets.push(packet)
+        }
+    }
     if r.left() != 0 { fail DecodeError { message: "Unexpected bytes in mod response" } }
     return result
 }
 
-fn exchange(net: Net, socket: String, data: List<u8>) -> List<u8>? {
+fn exchange(net: Net, socket: String, data: List<u8>, timeout_ms: u64) -> List<u8>? {
     let ok(conn) = net.connect_local(socket) else return none
     var size = Writer.new()
     size.i32(i32.wrap(data.len()))
@@ -92,8 +181,8 @@ fn exchange(net: Net, socket: String, data: List<u8>) -> List<u8>? {
     let start = unsafe { Instant.now() }
     loop {
         let elapsed = unsafe { Instant.now() }.nanos_since(start) / 1000000
-        if elapsed >= 2500 { return none }
-        net.poll(2500 - i64.wrap(elapsed), mut events)
+        if elapsed >= timeout_ms { return none }
+        net.poll(i64.wrap(timeout_ms - elapsed), mut events)
         for event in events {
             match event {
                 Event.Received(_) => {
@@ -107,12 +196,16 @@ fn exchange(net: Net, socket: String, data: List<u8>) -> List<u8>? {
     }
 }
 
-pub fn mod_event(socket: String, data: List<u8>, items: ItemCodecs) -> ModResult? {
+pub fn worker_call(socket: String, data: List<u8>, timeout_ms: u64 = 2500) -> List<u8>? {
     if data.len() > 2097152 { return none }
     let ok(net) = Net.new() else return none
-    let result = exchange(net, socket, data)
+    let result = exchange(net, socket, data, timeout_ms)
     net.free()
-    let bytes = result else return none
+    return result
+}
+
+pub fn mod_event(socket: String, data: List<u8>, items: ItemCodecs) -> ModResult? {
+    let bytes = worker_call(socket, data) else return none
     let ok(decoded) = decode(bytes, items) else return none
     return some(decoded)
 }

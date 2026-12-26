@@ -8,6 +8,7 @@ import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
@@ -18,6 +19,7 @@ final class RuntimeInventory {
     private static final ScopedValue<RuntimeInventory> ACTIVE = ScopedValue.newInstance();
     private final List<ItemStack> before = new ArrayList<>(SLOT_COUNT);
     private final List<ItemStack> drops = new ArrayList<>();
+    private final List<ExperienceOrb> orbs = new ArrayList<>();
     private final DynamicOps<Tag> ops;
     private final ServerPlayer player;
 
@@ -40,11 +42,24 @@ final class RuntimeInventory {
     }
 
     static void captureDrop(EntityJoinLevelEvent event) {
-        if (!ACTIVE.isBound() || event.loadedFromDisk() || !(event.getEntity() instanceof ItemEntity item)) return;
-        var active = ACTIVE.get();
-        if (event.getLevel() == active.player.level() && item.distanceToSqr(active.player) <= 4) {
-            active.drops.add(item.getItem().copy());
+        if (event.loadedFromDisk()) return;
+        if (ACTIVE.isBound() && event.getLevel() == ACTIVE.get().player.level()) {
+            var active = ACTIVE.get();
+            if (event.getEntity() instanceof ItemEntity item && item.distanceToSqr(active.player) <= 4) {
+                active.drops.add(item.getItem().copy());
+                event.setCanceled(true);
+                return;
+            }
+            if (ModRuntime.NATIVE && event.getEntity() instanceof ExperienceOrb orb) {
+                active.orbs.add(orb);
+                event.setCanceled(true);
+                return;
+            }
+        }
+        // The worker has no entity chunks. Its storage cannot flush a pending spawn.
+        if (ModRuntime.NATIVE) {
             event.setCanceled(true);
+            throw new UnsupportedOperationException("Unsupported native spawn: " + event.getEntity().getType());
         }
     }
 
@@ -63,5 +78,12 @@ final class RuntimeInventory {
         }
         out.writeVarInt(drops.size());
         for (var drop : drops) out.writeWithCodec(ops, ItemStack.CODEC, drop);
+        if (ModRuntime.NATIVE) {
+            out.writeVarInt(orbs.size());
+            for (var orb : orbs) {
+                out.writeDouble(orb.getX()).writeDouble(orb.getY()).writeDouble(orb.getZ());
+                out.writeVarInt(orb.getValue());
+            }
+        }
     }
 }

@@ -1,0 +1,11 @@
+modLoader = "javafml"
+loaderVersion = "*"
+license = "MIT"
+
+[[mods]]
+modId = "cmkdumper"
+version = "1.0.0"
+displayName = "CalxForge callback worker"
+
+[[mixins]]
+config = "calxforge.worker.mixins.json"

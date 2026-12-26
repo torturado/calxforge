@@ -89,6 +89,49 @@ def extract_runtime_tags(dump, plugins):
             write_resource(plugin, f"data/{namespace}/tags/{kind}/{path}.json", {"values": entries})
 
 
+def native_worldgen(value, blocks, tags, field=None):
+    # PlacedFeature.DIRECT_CODEC has inlined the feature graph. Only block IDs
+    # and block tags can refer to mod content supplied by the registry plugins.
+    if isinstance(value, dict):
+        return all(native_worldgen(v, blocks, tags, k) for k, v in value.items())
+    if isinstance(value, list):
+        return all(native_worldgen(v, blocks, tags, field) for v in value)
+    if not isinstance(value, str) or ":" not in value or value.removeprefix("#").startswith("minecraft:"):
+        return True
+    if field == "tag" or value.startswith("#"):
+        return value.removeprefix("#") in tags
+    return field not in ("type", "predicate_type") and value in blocks
+
+
+def extract_runtime_worldgen(dump, plugins):
+    worldgen = dump.get("worldgen")
+    if not worldgen:
+        return
+    shared = next(iter(plugins.values()))
+    blocks = {block["id"] for block in dump["blocks"]}
+    skipped = set()
+    for name, placed in worldgen["placed"].items():
+        namespace, path = name.split(":")
+        resource = f"data/{namespace}/worldgen/placed_feature/{path}.json"
+        if not (placed and native_worldgen(placed, blocks, dump["block_tags"])
+                and write_resource(plugins.get(namespace, shared), resource, placed)):
+            skipped.add(name)
+            print(f"[worldgen] Skipping unsupported placed feature {name}")
+
+    changed = 0
+    for name, biome in worldgen["biomes"].items():
+        steps = [[key for key in step if key not in skipped] for step in biome["resolved_features"]]
+        if steps == biome["features"]:
+            continue
+        resource = dict(biome, features=steps)
+        del resource["resolved_features"]
+        namespace, path = name.split(":")
+        if not write_resource(shared, f"data/{namespace}/worldgen/biome/{path}.json", resource):
+            raise ValueError(f"Invalid biome resource path for {name}")
+        changed += 1
+    print(f"[worldgen] placed_features={len(worldgen['placed']) - len(skipped)} biomes={changed}")
+
+
 def extract_runtime_recipes(namespace, dump, plugin):
     count = 0
     for path, recipe in dump["recipes"].get(namespace, {}).items():

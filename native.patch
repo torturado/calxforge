@@ -1,0 +1,468 @@
+--- a/src/server/level.calx
++++ b/src/server/level.calx
+@@ -101,6 +101,7 @@
+ import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
+ import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
+ import plugin.registries.{Def as PluginDef, PluginRegistries}
++import server.machines.{MachineOffer, level_tick, machine_tick, unload_machine}
+ import world.block_entity_ticks.{PLUGIN_TICKER}
+ import world.block_entity_updates.{CLIENT_DATA, custom_update_tag}
+ import world.level_queue.{LevelQueue, QueueEntry}
+@@ -3474,6 +3475,8 @@
+
+ pub struct Level {
+     pub custom_block_entities: Shared<PluginRegistries>? = none
++    machine_socket: String? = none
++    machine_timeout_at: i64? = none
+     /// The signals plugins' live instances set for their blocks, until each or its chunk goes:
+     /// weak and strong toward each side, 4 bits each from side 0, and what comparators read, -1
+     /// for nothing.
+@@ -7113,6 +7116,9 @@
+     /// Makes the versions of the packets this level keeps its own among the world's levels, as
+     /// it's the dimension at `dim` of them, whose whole ID is `key` (CAL-164).
+     pub fn set_dimension(mut self, dim: usize, key: own String) {
++        if variable("CALXFORGE_NATIVE") == some(String("1")) {
++            self.machine_socket = variable("CALXFORGE_SOCKET")
++        }
+         self.versions = u64(dim) << VERSION_SHIFT
+         self.key = key
+         // Its adventure predicates' numbers below 0, apart from each other level's and from the
+@@ -19560,6 +19566,14 @@
+     fn remove_binding(mut self, p: i64) {
+         self.flush_hoppers()
+         let old = self.bindings.remove(p) else return
++        if old.ticker == PLUGIN_TICKER {
++            if let socket = self.machine_socket.copy() {
++                let pos = BlockPos.unpack(p)
++                if not unload_machine(socket, self.key, pos) {
++                    self.lines.push(Entry.warn("Machine unload failed at {self.key} {pos.x} {pos.y} {pos.z}"))
++                }
++            }
++        }
+         _ = self.resting.remove(p)
+         if old.ticker == HOPPER_TICKER {
+             self.hopper_pos_set.remove(p)
+@@ -19714,7 +19728,9 @@
+         if let regs = self.custom_block_entities {
+             if let entry = regs.value.named(REGISTRY_BLOCK_ENTITY_TYPE, kind.copy()) {
+                 if let PluginDef.BlockEntity(def) = entry.def {
+-                    return if def.ticks { PLUGIN_TICKER } else { NO_TICKER }
++                    // Keep the generated registry's WASM callback flag off. The native
++                    // worker only needs a callback when a block entity actually ticks.
++                    return if def.ticks or self.machine_socket != none { PLUGIN_TICKER } else { NO_TICKER }
+                 }
+             }
+         }
+@@ -38461,6 +38477,81 @@
+ }
+
+ impl Level {
++    pub fn mod_level_tick(mut self, before: bool) {
++        let socket = self.machine_socket.copy() else return
++        if not level_tick(socket, self.key, self.game_time, before) {
++            self.lines.push(Entry.warn("NeoForge level tick failed at {self.key}"))
++        }
++    }
++
++    fn machine_offer(mut self, f: Facts, pos: BlockPos) -> MachineOffer? {
++        if self.hopper_pos_set.is_empty() { return none }
++        // A hopper can point down or horizontally. Use the face on the receiving block.
++        for side in 1..6 {
++            let from = BlockPos { x: pos.x + step_x(side), y: pos.y + step_y(side), z: pos.z + step_z(side) }
++            if not self.hopper_pos_set.contains(from.pack()) or not self.ticks_block_entity(from) { continue }
++            let state = self.read_block(from.x, from.y, from.z) else continue
++            if not f.state_enabled(state) or output_of(f, state, from).0 != pos { continue }
++            // Includes cooldowns parked in the timing wheel and batched hoppers.
++            if (self.block_entity_int(from.x, from.y, from.z, "TransferCooldown") ?? 0) > 0 { continue }
++            if self.causing and self.change_guarded(from.x, from.y, from.z) { continue }
++            let slots = self.reached_slots_at(from.x, from.y, from.z) else continue
++            for (slot, held) in slots.enumerate() {
++                let stack = held else continue
++                let count = count_of(held)
++                if count <= 0 { continue }
++                let one = with_count(stack, 1) else continue
++                return some(MachineOffer { hopper: from, face: side, slot: slot, one: one, rest: with_count(stack, count - 1) })
++            }
++        }
++        return none
++    }
++
++    /// The callback runs synchronously between two native tickers. Validate the entire reply
++    /// before touching either inventory, then notify comparators after both writes.
++    pub fn tick_machine(mut self, pos: BlockPos, state: u32) -> u32? {
++        let socket = self.machine_socket.copy() else return none
++        if self.machine_timeout_at == some(self.game_time) { return none }
++        let shared = self.shared_env() else return none
++        let Env { facts: f, .. } = shared.value
++        let (x, y, z) = (pos.x, pos.y, pos.z)
++        let Tag.Compound(fields) = self.saved_block_entity(x, y, z) ?? Tag.End else return none
++        var saved = fields.copy()
++        let previous = saved.remove(String(CLIENT_DATA))
++        let ok(power) = best_neighbour_signal(f, self, x, y, z, true) else return none
++        let offer = self.machine_offer(f, pos)
++        let timeout: u64 = if previous == none { 2000 } else { 250 }
++        let result = match machine_tick(socket, self.key, self.game_time, pos, f, state, saved, power, offer, timeout) {
++            ok(reply) => {
++                if reply == none {
++                    self.machine_timeout_at = some(self.game_time)
++                    self.lines.push(Entry.warn("Machine worker unavailable at {self.key} {x} {y} {z}"))
++                }
++                reply
++            },
++            err(problem) => {
++                self.lines.push(Entry.warn("Machine tick failed at {self.key} {x} {y} {z}: {problem.message}"))
++                none
++            },
++        } else {
++            let retry = self.game_time + 20
++            self.rest_ticker(x, y, z, retry)
++            return none
++        }
++        if result.accepted {
++            let input = offer else return none
++            let from = input.hopper
++            if not self.set_container_slot_at(from.x, from.y, from.z, input.slot, input.rest) { return none }
++        }
++        let send = previous != some(Tag.Compound(result.client.copy()))
++        if saved != result.saved or send {
++            if not self.put_custom_block_entity(x, y, z, some(result.saved), some(result.client)) { return none }
++            if send { self.block_updated(x, y, z) }
++        }
++        if result.accepted { self.hopper_moved(offer!.hopper) }
++        return if result.state != state { some(result.state) } else { none }
++    }
++
+     /// Sets the custom block entity at x, y, z as its plugin's live instance says: what it saves,
+     /// `saved`, in place of all but its ID and place, and what clients get of it, `client`, kept
+     /// beside that under `CLIENT_DATA`. With none for either, that stays as it is. Whether there's
+--- a/src/server/network.calx
++++ b/src/server/network.calx
+@@ -8,7 +8,7 @@
+
+ import protocol.configuration.{ClientboundRegistryData}
+ import protocol.common.{ClientboundUpdateTags}
+-import server.runtime.{ModResult, add_roots, mod_event}
++import server.runtime.{BlockInteraction, ModMenu, ModResult, add_roots, mod_event}
+
+ import server.address_limit.{LatelyNamed, is_public}
+ import server.neoforge.{NeoForgeData, frozen_mapping}
+@@ -1017,6 +1017,9 @@
+     mod_commands: List<String> = []
+     mod_level: i32? = none
+     mod_tabs: List<u8> = []
++    mod_menu: ModMenu? = none
++    mod_setup: List<u8> = []
++    mod_channels: Set<String> = Set<String>()
+     neoforge_query: List<u8> = []
+     pending_plugin_pack: PluginPackUpdate? = none
+     debug_info: ClientDebugInfo = ClientDebugInfo()
+@@ -22402,7 +22405,10 @@
+             // The thread's panic context names the level, as `tickChildren` fills a crash
+             // report's `Affected level` (CAL-1044).
+             push_context_values("level", [i64.wrap(d)])
++            let active = self.tick_rate.runs and self.levels[d].ticking_chunk_count() > 0
++            if active { self.levels[d].mod_level_tick(true) }
+             self.tick_level(d)
++            if active { self.levels[d].mod_level_tick(false) }
+             pop_context()
+             // What the codec threads have encoded goes as the tick goes on (D576).
+             let p_enc_0 = self.profiler.clock_ns()
+@@ -35655,7 +35661,7 @@
+                     return open
+                 }
+                 // What its codec checks as it's read stops the connection now, not as it'd run.
+-                if let fault = self.unreadable(p) {
++                if let fault = self.unreadable(p, con.mod_menu) {
+                     self.fault(mut con, decode_exception(fault))
+                     return false
+                 }
+@@ -35739,7 +35745,7 @@
+         let r = Reader.new(packet_bytes(id, body))
+         let ok(got) = isolate_owned(PlayBytes { reader: r, test: false }, decode_play) else return false
+         let p = got.got else return false
+-        return not on_server_thread_play(p) or self.unreadable(p) == none
++        return not on_server_thread_play(p) or self.unreadable(p, con.mod_menu) == none
+     }
+
+     // Whether the connection's `_id` query property matches `allowed-connection-ids`, matching
+@@ -37594,7 +37600,10 @@
+                         return false
+                     }
+                     con.neoforge_query.clear()
++                    con.mod_channels.clear()
++                    con.mod_setup = setup.network.copy()
+                     for ch in setup.play {
++                        con.mod_channels.insert(ch.copy())
+                         con.hooks.client_channels.insert(ch.copy())
+                     }
+                     self.send_nf_payload(mut con, "neoforge", "network", setup.network.copy())
+@@ -38276,6 +38285,10 @@
+     }
+
+     fn dispatch_mod(mut self, con: mut Connection, event: String, text: String) -> ModResult? {
++        return self.dispatch_mod_with_block(mut con, event, text, none)
++    }
++
++    fn dispatch_mod_with_block(mut self, con: mut Connection, event: String, text: String, block: BlockInteraction?) -> ModResult? {
+         let socket = variable("CALXFORGE_SOCKET") else return none
+         let p = con.profile.copy() else return none
+         var w = Writer.new()
+@@ -38302,6 +38315,11 @@
+             w.bool(item != none)
+             if let stack = item { w.nbt(stack) }
+         }
++        if event == "join" {
++            w.raw(con.mod_setup)
++            con.mod_setup.clear()
++        }
++        if let snapshot = block { snapshot.write(mut w) }
+         let items = self.packet_items.copy() else return none
+         if w.problem() != none { return none }
+         let result = mod_event(socket, w.into_bytes(), items) else {
+@@ -38309,6 +38327,31 @@
+             if event != "leave" { self.system_message(mut con, Component.literal("NeoForge event failed").colored("red")) }
+             return none
+         }
++        // A menu transfer changes the block and the player together. The
++        // worker uses the frozen registry IDs already negotiated by this client.
++        if result.saved != none {
++            let snapshot = block else return none
++            let pos = snapshot.hit.pos
++            let d = con.player.dim
++            let Tag.Compound(original) = snapshot.entity else return none
++            let saved = result.saved else return none
++            if not original.contains("id") or not saved.contains("id") or saved["id"] != original["id"] { return none }
++            if not self.levels[d].put_custom_block_entity(pos.x, pos.y, pos.z, result.saved, result.shown) { return none }
++            if result.shown != none { self.levels[d].block_updated(pos.x, pos.y, pos.z) }
++        }
++        if result.menu == 0 {
++            con.mod_menu = none
++        } else if event == "use_block" {
++            let snapshot = block else return none
++            let pos = snapshot.hit.pos
++            let d = con.player.dim
++            let shared = self.levels[d].shared_env() else return none
++            let state = self.levels[d].state_here(pos.x, pos.y, pos.z) else return none
++            con.mod_menu = some(ModMenu {
++                id: result.menu, dim: d, hit: snapshot.hit, block: shared.value.facts.block(state),
++                created: self.levels[d].block_entity_made_at(pos.x, pos.y, pos.z),
++            })
++        }
+         // Apply only fully decoded and saveable inventory changes.
+         if con.player.status.xp_level != result.xp_level or con.player.status.xp_progress != result.xp_progress or con.player.status.xp_total != result.xp_total {
+             con.player.status.xp_level = result.xp_level
+@@ -38322,7 +38365,14 @@
+             con.player.inventory.set_slot(id, con.player.selected, stack.copy())
+         }
+         if event != "leave" {
+-            if result.changed != 0 { self.sync_inventory_changes(mut con, result.changed) }
++            if result.changed != 0 and con.mod_menu == none { self.sync_inventory_changes(mut con, result.changed) }
++            for packet in result.packets { self.send_bytes_as(mut con, packet.copy(), true) }
++            for (x, y, z, value) in result.orbs {
++                let d = con.player.dim
++                let pick = self.levels[d].next_int_below(40)
++                self.levels[d].add_orb(x, y, z, value, pick)
++            }
++            if not result.orbs.is_empty() { self.make_drops(con.player.dim) }
+             for drop in result.drops { self.drop_unfit(mut con, drop) }
+             for (group, ticks) in result.cooldowns { self.add_cooldown(mut con, group, ticks) }
+             for (overlay, message) in result.messages {
+@@ -39677,7 +39727,13 @@
+
+     fn block_entity_callback(mut self, d: usize, pos: BlockPos, state: u32, id: u32, generation: u32) {
+         if self.levels[d].read_block(pos.x, pos.y, pos.z) != some(state) { return }
+-        let caller = self.callback_caller(REGISTRY_BLOCK_ENTITY_TYPE, id) else return
++        let caller = self.callback_caller(REGISTRY_BLOCK_ENTITY_TYPE, id) else {
++            let next = self.levels[d].tick_machine(pos, state) else return
++            if self.levels[d].read_block(pos.x, pos.y, pos.z) == some(state) {
++                _ = self.write_block(d, pos.x, pos.y, pos.z, next, 3)
++            }
++            return
++        }
+         let world = self.plugin_world_handle(d)
+         let rest = BlockTickCall { world: world, x: pos.x, y: pos.y, z: pos.z, state: state }.encode()
+         _ = self.call_back(d, caller, BLOCK_CALLBACK_TICK, rest, pos.x >> 4, pos.z >> 4, generation)
+@@ -52067,6 +52123,10 @@
+     // menu's. A click vanilla throws on is logged and disconnects the player, `packet_failed`
+     // (CAL-3028).
+     fn container_click(mut self, con: mut Connection, c: ServerboundContainerClick) -> bool {
++        if let menu = con.mod_menu {
++            if c.container_id == menu.id { self.mod_menu_action(mut con, "menu_click", some(c.copy()), none) }
++            return true
++        }
+         var click = match self.click_of(c) {
+             ClickRead.Unready => return true,
+             ClickRead.Fault(f) => {
+@@ -52202,6 +52262,10 @@
+     // `doCloseContainer`, as `handleContainerClose` runs it whatever container the client names:
+     // the container's menu they have open closed (CAL-144), else the inventory menu's `removed`.
+     fn close_menu(mut self, con: mut Connection) {
++        if con.mod_menu != none {
++            self.mod_menu_action(mut con, "menu_close", none, none)
++            return
++        }
+         if con.player.container != none or con.player.live_menu != none {
+             self.close_container(mut con)
+         } else {
+@@ -52272,6 +52336,7 @@
+     // `closeContainer`, and the next container ID, from 1 to 100. False, and nothing done, until
+     // the item registries are read.
+     fn menu_opening(mut self, con: mut Connection) -> bool {
++        if con.mod_menu != none { self.abort_mod_menu(mut con) }
+         if not self.items_ready() {
+             return false
+         }
+@@ -54983,6 +55048,10 @@
+     // `closeContainer`: the client told its menu's closed, `ClientboundContainerClosePacket`,
+     // then `doCloseContainer` (CAL-144).
+     fn close_and_tell(mut self, con: mut Connection) {
++        if con.mod_menu != none {
++            self.abort_mod_menu(mut con)
++            return
++        }
+         let id = match con.player.container {
+             some(open) => open.id,
+             none => if let live = con.player.live_menu { live.window } else { 0 },
+@@ -57624,7 +57693,11 @@
+                 if con.player.container != none {
+                     invalidate = true
+                 }
+-                self.broadcast_menu(mut con)
++                if con.mod_menu != none {
++                    self.mod_menu_action(mut con, "menu_sync", none, none)
++                } else {
++                    self.broadcast_menu(mut con)
++                }
+                 if not self.container_valid(con) {
+                     invalidate = true
+                     self.close_and_tell(mut con)
+@@ -107345,6 +107418,65 @@
+         return outcome.cancelled
+     }
+
++    fn abort_mod_menu(mut self, con: mut Connection) {
++        let menu = con.mod_menu.take() else return
++        _ = self.dispatch_mod(mut con, "menu_abort", "")
++        self.send(mut con, ClientboundContainerClose { container_id: menu.id }, State.Play)
++        self.send_inventory(mut con)
++    }
++
++    // Re-read the block on every request. Its properties and inventory may
++    // change while the screen is open, but a replacement invalidates the menu.
++    fn mod_menu_snapshot(self, con: Connection, menu: ModMenu) -> BlockInteraction? {
++        let d = menu.dim
++        let (x, y, z) = (menu.hit.pos.x, menu.hit.pos.y, menu.hit.pos.z)
++        if not can_replace_menu(con, d) or con.player.live_menu != none { return none }
++        if not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) { return none }
++        if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) { return none }
++        let shared = self.levels[d].shared_env() else return none
++        let state = self.levels[d].state_here(x, y, z) else return none
++        if shared.value.facts.block(state) != menu.block or self.levels[d].block_entity_made_at(x, y, z) != menu.created { return none }
++        let entity = self.levels[d].saved_block_entity(x, y, z) else return none
++        return some(BlockInteraction { hit: menu.hit, state: shared.value.facts.codec.encode_full(state), entity: some(entity) })
++    }
++
++    fn mod_menu_action(mut self, con: mut Connection, event: String, click: ServerboundContainerClick?, payload: ServerboundCustomPayload?) {
++        let menu = con.mod_menu else return
++        var snapshot = self.mod_menu_snapshot(con, menu) else {
++            self.abort_mod_menu(mut con)
++            return
++        }
++        snapshot.click = click.copy()
++        snapshot.payload = payload.copy()
++        if self.dispatch_mod_with_block(mut con, event, "", some(snapshot)) == none {
++            self.abort_mod_menu(mut con)
++        } else if con.mod_menu == none {
++            self.send_inventory(mut con)
++        }
++    }
++
++    // Let NeoForge veto a mod interaction or finish it in onItemUseFirst.
++    // Only the packet path reaches here, after the reach, protection and plugin checks.
++    fn native_block_stopped(mut self, con: mut Connection, u: ServerboundUseItemOn, hand: i32, face: i32, held: Tag?) -> bool {
++        if con.mod_level == none or variable("CALXFORGE_NATIVE") != some(String("1")) { return false }
++        if con.mod_menu != none or con.player.container != none or con.player.live_menu != none { return true }
++        let d = con.player.dim
++        let (x, y, z) = (u.pos.x, u.pos.y, u.pos.z)
++        let state = self.levels[d].state_here(x, y, z) else return true
++        if state < STATE_COUNT and (held == none or stack_item(held).starts_with("minecraft:")) { return false }
++        let shared = self.levels[d].shared_env() else return true
++        var hit = u
++        hit.hand = hand
++        hit.direction = face
++        let block = BlockInteraction {
++            hit: hit,
++            state: shared.value.facts.codec.encode_full(state),
++            entity: self.levels[d].block_entity_tag(x, y, z),
++        }
++        let result = self.dispatch_mod_with_block(mut con, "use_block", "", some(block)) else return true
++        return result.menu != 0 or result.cancelled or result.move_to != none or con.player.dim != d or held_in(con, hand) != held
++    }
++
+     // `handleUseItemOn` (CAL-139): the player using what one hand holds on the block they clicked.
+     // The sequence number's acked as the connection next ticks, the most of those asked, one below
+     // 0 throwing before anything's done, which disconnects them (CAL-3028); a hand past the last is
+@@ -107434,6 +107566,14 @@
+             // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
+             var consumed = false
+             if not self.demo_over(mut con) {
++                if self.native_block_stopped(mut con, u, hand, face, before_hand) {
++                    if con.hooks.use_once {
++                        con.use_taken = some(EndedClick { tick: con.player.tick_count, step: use_step(hand, false), held: before_hand.copy() })
++                    }
++                    if con.mod_menu == none { self.send_inventory(mut con) }
++                    if con.player.dim == d { self.resync_use_on(mut con, d, face, x, y, z) }
++                    return true
++                }
+                 let answer = self.live_answers_use(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z))
+                 if answer == 1 {
+                     consumed = true
+@@ -117654,6 +117794,10 @@
+             // `calcite:expect/NAME` that a connection for NAME is opening, whose hello the next
+             // tick waits for (CAL-1345).
+             PlayIn.CustomPayload(c) => {
++                if con.mod_menu != none and con.mod_channels.contains(c.channel.to_string()) {
++                    self.mod_menu_action(mut con, "menu_payload", none, some(c.copy()))
++                    return not con.closing
++                }
+                 if c.channel.namespace == "calcite" and c.channel.path == "local_chat_v1" and con.local_chat_owner != none {
+                     return self.local_chat(mut con, c.payload)
+                 }
+@@ -117875,6 +118019,9 @@
+                 return self.container_click(mut con, c)
+             },
+             PlayIn.ContainerClose(c) => {
++                if let menu = con.mod_menu {
++                    if c.container_id != menu.id { return true }
++                }
+                 if let open = con.player.container {
+                     if open.virtual_slots != none and c.container_id != open.id { return true }
+                 }
+@@ -127192,7 +127339,7 @@
+     // Why a play packet doesn't read, as its codec checks it before vanilla hands it to the
+     // server thread: an action past its kind's last, a click's or a creative slot's items
+     // (CAL-150), a bundle selection under -1, and a beacon effect that isn't in the registry.
+-    fn unreadable(mut self, p: PlayIn) -> String? {
++    fn unreadable(mut self, p: PlayIn, mod_menu: ModMenu?) -> String? {
+         match p {
+             PlayIn.PlayerAction(a) => {
+                 if a.action < 0 or a.action >= ACTIONS {
+@@ -127210,6 +127357,10 @@
+                 }
+             },
+             PlayIn.ContainerClick(c) => {
++                // The worker decodes the changed stacks with the client's mod codecs.
++                if let menu = mod_menu {
++                    if menu.id == c.container_id { return none }
++                }
+                 if let ClickRead.Fault(f) = self.click_of(c) {
+                     return some(f)
+                 }
+@@ -166529,6 +166680,7 @@
+     }
+
+     fn take_out_with(mut self, con: mut Connection, goodbye: bool, journal_fresh: bool) -> bool {
++        if con.mod_menu != none { self.abort_mod_menu(mut con) }
+         if con.mod_level != none {
+             con.mod_level = none
+             _ = self.dispatch_mod(mut con, "leave", "")

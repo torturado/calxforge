@@ -4,7 +4,7 @@ set -euo pipefail
 
 mode=alpha
 case ${1:-} in
-    --runtime|--inspect|--integrated) mode=${1#--}; shift ;;
+    --native|--runtime|--inspect|--integrated) mode=${1#--}; shift ;;
 esac
 expected=2
 if [[ $mode == inspect || $mode == integrated ]]; then
@@ -12,6 +12,7 @@ if [[ $mode == inspect || $mode == integrated ]]; then
 fi
 if [[ $# != "$expected" || ${1:-} == --* ]]; then
     echo "Usage: ./build.sh NEOFORGE_SERVER_DIR CALCITE_LINUX_X64_DIR
+       ./build.sh --native NEOFORGE_SERVER_DIR CALCITE_LINUX_X64_DIR
        ./build.sh --runtime NEOFORGE_SERVER_DIR CALCITE_LINUX_X64_DIR
        ./build.sh --integrated NEOFORGE_SERVER_DIR
        ./build.sh --inspect NEOFORGE_SERVER_DIR" >&2
@@ -62,6 +63,11 @@ publish() {
 mkdir -p reference/mods classes
 cp "$reference/eula.txt" reference/
 cp -R --reflink=auto "$reference/libraries" reference/
+if [[ $mode == native || $mode == integrated ]]; then
+    for folder in config defaultconfigs kubejs scripts; do
+        if [[ -d "$reference/$folder" ]]; then cp -R --reflink=auto "$reference/$folder" reference/; fi
+    done
+fi
 
 if [[ $mode != alpha ]]; then
     find "$reference/mods/" -maxdepth 1 -iname '*.jar' -xtype f -exec cp -t reference/mods/ -- {} +
@@ -87,9 +93,6 @@ if [[ $mode == integrated ]]; then
     javac -proc:none --release 25 -cp "$patched:$universal:$classpath" -d classes \
         "$src"/src/com/calcite/integrated/{,mixin/}*.java
     jar --create --no-manifest --file reference/mods/calxforge-integrated.jar -C classes . -C "$src/res" .
-    for folder in config defaultconfigs kubejs scripts; do
-        if [[ -d "$reference/$folder" ]]; then cp -R --reflink=auto "$reference/$folder" reference/; fi
-    done
     mv reference dist
     cp "$src/run.sh" dist/
     printf 'server-ip=127.0.0.1\nonline-mode=true\nuse-native-transport=false\n' >dist/server.properties
@@ -108,9 +111,15 @@ fi
 printf 'server-ip=127.0.0.1\nserver-port=0\nuse-native-transport=false\n' >reference/server.properties
 javac -proc:none --release 25 -cp "$patched:$universal:$classpath" -d classes "$root"/tools/dumper/src/com/calcite/dumper/*.java
 jar --create --file reference/mods/calxforge-export.jar -C classes . -C "$root/tools/dumper/res" .
+export_mode=$mode
+export_flags=()
+if [[ $mode == native ]]; then
+    export_mode=runtime
+    export_flags+=(-Dcalxforge.worldgen=true)
+fi
 (
     cd reference
-    timeout --kill-after=20 240 java -Xmx2G "-Dcalxforge.$mode=true" "@$loader/unix_args.txt" nogui </dev/null >&2
+    timeout --kill-after=20 240 java -Xmx2G "-Dcalxforge.$export_mode=true" "${export_flags[@]}" "@$loader/unix_args.txt" nogui </dev/null >&2
 )
 if [[ $mode == inspect ]]; then
     cat neoforge-data/mods.json
@@ -121,7 +130,7 @@ mkdir -p dist/plugins
 cp -R "$root/plugins" "$root/tools" .
 cp "$runtime/libwasmtime.so" dist/
 opts=()
-if [[ $mode == runtime ]]; then
+if [[ $export_mode == runtime ]]; then
     opts+=(--runtime)
 fi
 python3 tools/gen_plugins_data.py "$universal" "${opts[@]}"
@@ -131,21 +140,33 @@ fetch_calcite
 (
     cd calcite-src
     patch --batch -p1 < "$root/calcite.patch"
-    if [[ $mode == runtime ]]; then
+    if [[ $export_mode == runtime ]]; then
         cp "$root/tools/runtime.calx" src/server/
         patch --batch -p1 < "$root/runtime.patch"
+        if [[ $mode == native ]]; then
+            cp "$root/tools/machines.calx" src/server/
+            patch --batch -p1 < "$root/native.patch"
+        fi
     fi
     "$calx" build --release --cpu x86-64-v2 src/calcite.calx -o "$work/dist/calcite"
 )
-if [[ $mode == runtime ]]; then
+if [[ $export_mode == runtime ]]; then
     while read -r plugin; do
         tools/build_plugin.sh "$plugin"
     done < runtime-plugins.txt
     mkdir dist/neoforge
+    if [[ $mode == native ]]; then
+        jar --create --file reference/mods/calxforge-export.jar -C classes . -C "$root/tools/dumper/worker-res" .
+        for folder in defaultconfigs kubejs scripts; do
+            if [[ -d reference/$folder ]]; then mv "reference/$folder" dist/neoforge/; fi
+        done
+        cp reference/eula.txt dist/
+        printf 'server-ip=127.0.0.1\nonline-mode=true\nwhite-list=true\n' >dist/server.properties
+    fi
     mv reference/{libraries,mods,config,eula.txt} dist/neoforge/
     printf 'server-ip=127.0.0.1\nserver-port=0\nuse-native-transport=false\npause-when-empty-seconds=-1\nview-distance=2\nsimulation-distance=2\n' >dist/neoforge/server.properties
     cp tools/run.py dist/
-    python3 dist/run.py --seal
+    python3 dist/run.py --seal "$mode"
 else
     for plugin in gravestone constructionstick securitycraft mezz_config jei; do
         tools/build_plugin.sh "$plugin"

@@ -9,14 +9,103 @@
 
 CalxForge is an experimental compatibility layer for [Calcite](https://github.com/ellipog/calcite), a native Minecraft server written in [Calx](https://calxlang.com).
 
-CalxForge has two ways to run original NeoForge JARs. **Integrated mode** runs one world with a native Calcite tick loop and an in-process NeoForge simulation. Use this mode for block interactions, machines, entities, menus, custom packets and world generation. **Bridge mode** runs the standalone Calcite world and forwards selected actions to a separate JVM. The older **native alpha** uses handwritten plugins for a fixed pack.
+**Native mode** runs the game in Calcite and executes selected NeoForge callbacks in a Java worker. **Integrated mode** uses Calcite's scheduler with NeoForge's in-process simulation for packs that need the full Java world. **Bridge mode** retains the earlier separate Java server. The older **native alpha** uses handwritten plugins for a fixed pack.
 
 ## Run a NeoForge pack
 
 Use Linux x86-64-v2, JDK 25 on `PATH`, Bash, GNU coreutils, GNU findutils, curl, tar, Clang and [Calx nightly 202612250711](https://github.com/ellipog/calx/releases/tag/v0.1.0-nightly.202612250711). The build uses `~/.calx/bin/calx` by default. Set `CALX` to an absolute compiler path to override it.
 
 1. Install a dedicated server using the [NeoForge 26.4.1.5-beta installer](https://maven.neoforged.net/releases/net/neoforged/neoforge/26.4.1.5-beta/neoforge-26.4.1.5-beta-installer.jar). Complete its [Minecraft EULA](https://aka.ms/MinecraftEULA) setup. Place trusted server-compatible JARs and their dependencies at the top level of `mods/`.
-2. Move any existing `dist/` aside. Build from the repository root and launch the new server.
+2. Move any existing `dist/` aside. Build from the repository root using one of the modes below. Each build creates a new distribution.
+
+### Native execution
+
+Install Python 3.11+ and patch. Extract the [Calcite Linux x64 archive](https://calcitemc.com/download/archive/calcite-linux-x64.tar.gz) for its `libwasmtime.so`.
+
+```sh
+./build.sh --native /path/to/neoforge-server /path/to/calcite
+cd dist
+python3 run.py
+```
+
+The new server listens on loopback with online authentication and an empty allowlist. Run `whitelist add YourPlayerName` in the console. Connect to `localhost:25565` with Minecraft Java 26.4.1, NeoForge 26.4.1.5-beta and the pack's client mods. Type `stop` to save and shut down.
+
+The build starts a temporary NeoForge server to export registries, tags, recipes and network data. It copies the original JARs, libraries, EULA, configuration and scripts. Rebuild when changing the pack. The launcher checks the JAR hashes in `pack.json` before startup.
+
+- Calcite owns the game clock, terrain, chunk loading and storage, entity simulation, physics, redstone, network connections and player state. It serves the NeoForge handshake, including frozen registry IDs, synced tags and extended recipe book settings.
+- The [Java adapter](tools/dumper/src/com/calcite/dumper/WorkerServerMixin.java) initializes NeoForge and the dimension contexts required by mods. It skips dedicated server listeners, spawn preparation and the game loop, rejects chunk tickets and waits for callbacks. At shutdown it reports the tick and loaded chunk counts. Back up `world/` and `neoforge/` together. Mods can store data in `neoforge/worker-data/`.
+- The [event bridge](runtime.patch) runs original login, logout, command, chat and item handlers. Calcite sends a player snapshot and applies validated results. [Block interactions](native.patch) involving modded items or blocks also run NeoForge's right-click and first-use hooks on a read-only snapshot of the targeted block and its block entity. A partial veto stops the entire click.
+
+- Calcite schedules level events and [mod block entity tickers](tools/machines.calx). The worker calls the original ticker with native game time, block state, saved data and redstone power. A connected hopper can offer an item through the block's sided item capability. Calcite validates the reply and saves the machine and its client update with the chunk.
+- [Menus](tools/dumper/src/com/calcite/dumper/MenuRuntime.java) use the mod's original handlers and packet codecs. Calcite supplies player, block and inventory state, checks the target and forwards negotiated play payloads while the menu is open.
+- The build exports entity type properties and reads registered feature placements after biome modifiers. Calcite generates compatible placements in vanilla biomes. Check the build's `[worldgen]` messages for unsupported codecs.
+
+**Coverage limits.** A block callback sees its target. Adjacent block queries, general world writes, custom mob AI and arbitrary spawning need further support. The adapter handles a subset of component and recipe codecs and menu-related play payloads. Custom biomes and anonymous features are outside the exporter. JVM mixins affect Java code only.
+
+### Native verification
+
+We tested the extended Uton pack below over offline loopback with an unmodified graphical Minecraft Java 26.4.1 client running NeoForge and 25 client JARs. The server used 16 original pack JARs plus the adapter. A hopper supplied 20 iron ores to an enrichment chamber. The player took 40 iron dust through the original menu. After restart the inventory, seven XP and 80,000 energy remained. The menu's redstone control switched to high via a custom payload. The machine waited 500 ticks for power, then processed two more ores into four dust. The worker reported zero server ticks and zero loaded chunks at shutdown.
+
+The client also rendered a summoned baby creeper from Mekanism Additions. The exporter read 11 custom entity types from the pack. Calcite accepted summons for the ten summonable types and rejected the remaining type.
+
+With [Skniro's Nether and End Ores](https://modrinth.com/mod/skniros-nether-end-ores/version/bdvnPSJi) added, a normal world with seed `12345` generated 2,520 mod blocks in the Nether and 756 in the End. Counts use the saved block palettes and indices of the 16 full chunks from (0, 0) through (3, 3) in each dimension. The build skipped 11 Mekanism placements with custom codecs.
+
+### Reproduce the native benchmarks
+
+Use Linux, Python 3.11+ with psutil 7 and JDK 25. Install [Uton Optimization 1.0.0 Beta-2](https://modrinth.com/modpack/uton/version/cMT7HuE3) with its server-compatible files and configuration overrides. For the extended pack, add [Mekanism](https://modrinth.com/mod/mekanism/version/AAe7Bgtb), [Generators](https://modrinth.com/mod/mekanism-generators/version/3XZHhjsx), [Additions](https://modrinth.com/mod/mekanism-additions/version/wfkhrQTO), [XP Tome](https://modrinth.com/mod/xp-tome/version/KhmZFL6K) and [Server Utility Commands](https://modrinth.com/mod/server-utility-commands/version/MymvzhiM). Build each distribution separately with `--native`.
+
+Run from the repository root, substituting paths to each installation and its matching build. The CPU list selects six physical cores on the measurement host. Adjust it for other CPUs.
+
+```sh
+taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py --dist /path/to/uton/dist \
+  --neoforge /path/to/uton/server --players 32 --groups 8 --runs 2 --sprints 3 --ticks 2000 > uton.json
+taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py --dist /path/to/extended/dist \
+  --neoforge /path/to/extended/server --players 32 --groups 8 --runs 2 --sprints 3 --ticks 2000 \
+  --use-item xpbook:xp_tome \
+  --machine 'mekanism:enrichment_chamber{energy_container:{stored:100000L},component_config:{items:{config:[I;1,1,1,1,1,1]}}}' \
+  --feeder 'minecraft:hopper{Items:[{Slot:0b,id:"minecraft:iron_ore",count:9}]}' \
+  --meter energy_container.stored --per-tick -5 \
+  --expect-machine 'mekanism:enrichment_chamber[active=false]{energy_container:{stored:91000L},items:[{container:1b,stored:{type:{id:"mekanism:dust_iron"},amount:18L}}]}' > extended.json
+```
+
+The [runner](tools/benchmark.py) checks mod hashes, starts fresh offline loopback servers in alternating order and waits for every [protocol client](tools/bench_clients.py) to enter play, acknowledge a teleport and receive chunks. Clients turn at 20 Hz and swing once a second. With the XP storage item they alternate sneaking and ordinary use every two seconds. The runner checks the first player's experience moves between 0 and 100.
+
+Each flat world uses seed 12345, view and simulation distances of six, four forced chunks, 1,024 hoppers and 64 falling armor stands. Player groups spawn 256 blocks apart. The runner checks the stands land and redstone power changes from 15 to 0. Each process warms up for one sprint. JSON includes each measured sprint, a six-second real-time interval and the last 100 ticks' percentiles. Faster sprints receive fewer wall-clock input packets.
+
+The extended run adds a hopper and an enrichment chamber. The runner checks for an empty feeder, 18 iron dust and 91,000 remaining energy after each batch. During real-time play it checks for 116–124 game ticks in six seconds and an energy decrease of five units per tick within two ticks' tolerance. It finishes the live batch outside the timed interval. A native run requires the worker to report zero server ticks and zero loaded chunks at shutdown.
+
+CPU seconds sum user and system time across the server process tree, including the native launcher, Calcite supervisor and JVM. Memory samples average each interval's endpoints. PSS apportions shared pages, RSS counts shared pages in each process and swap is reported separately. Clients run separately. Both JVMs use `-Xms64M -Xmx2G -XX:+UseSerialGC`.
+
+For a longer control run using the JVM's default collector on both servers, use the same extended pack and supply 24 ores. The expected output is 48 dust and 76,000 remaining energy.
+
+```sh
+CALXFORGE_GC=default taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py --dist /path/to/extended/dist \
+  --neoforge /path/to/extended/server --players 32 --groups 8 --runs 2 --sprints 3 --ticks 5000 \
+  --use-item xpbook:xp_tome \
+  --machine 'mekanism:enrichment_chamber{energy_container:{stored:100000L},component_config:{items:{config:[I;1,1,1,1,1,1]}}}' \
+  --feeder 'minecraft:hopper{Items:[{Slot:0b,id:"minecraft:iron_ore",count:24}]}' \
+  --meter energy_container.stored --per-tick -5 \
+  --expect-machine 'mekanism:enrichment_chamber[active=false]{energy_container:{stored:76000L},items:[{container:1b,stored:{type:{id:"mekanism:dust_iron"},amount:48L}}]}' > control.json
+```
+
+### Native measurements
+
+These are median results per sprint on Linux x86-64, a Core i5-13500 and JDK 25.0.5.1. The 32 loopback protocol clients ran in eight groups. We ran the extended 2,000-tick command three times for six pairs of fresh processes, alternating order within each invocation. The base and longer control commands ran once each for two pairs each. Each pair contributed three measured sprints per server.
+
+| Pack and collector | Ticks | Server | CPU seconds | PSS (MiB) | MSPT | Elapsed (s) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Uton, Serial | 2,000 | NeoForge | 5.330 | 1,212.6 | 1.570 | 3.20 |
+| Uton, Serial | 2,000 | Calcite | 2.720 | 763.3 | 0.695 | 1.49 |
+| Extended, Serial | 2,000 | NeoForge | 5.655 | 1,322.8 | 1.715 | 3.50 |
+| Extended, Serial | 2,000 | Calcite | 4.370 | 919.4 | 1.205 | 2.50 |
+| Extended, JVM default | 5,000 | NeoForge | 15.205 | 1,441.8 | 1.695 | 8.53 |
+| Extended, JVM default | 5,000 | Calcite | 9.575 | 1,364.7 | 1.165 | 5.98 |
+
+Across the 18 extended Serial GC sprints per server, Calcite reduced median CPU time by 22.7%, PSS by 30.5% and MSPT by 29.7%. All six pairs showed reductions on all three measures. Every six-second sample advanced 121 ticks. Every extended sample consumed 605 energy. The median of the six live P95 readings was 9.8 ms on NeoForge and 8.7 ms on Calcite. One pair had a higher native P95 and one tied.
+
+The longer control reduced median PSS by 5.3% with one pair using more memory on Calcite. An earlier run during compilation reached 104 ms native P95. The control repeated its collector and workload after compilation with live progress checks and recorded 6.4 and 7.7 ms native P95. The cause of the earlier spike remains undetermined. These measurements cover the flat-world workload above on a shared host.
+
+### Integrated launch
 
 ```sh
 ./build.sh --integrated /path/to/neoforge-server

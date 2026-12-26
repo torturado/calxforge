@@ -9,7 +9,7 @@ import shutil
 import struct
 import zipfile
 
-from datapacks import extract_data, extract_runtime_recipes, extract_runtime_tags
+from datapacks import extract_data, extract_runtime_recipes, extract_runtime_tags, extract_runtime_worldgen
 
 # --- Unnamed (Network) NBT encoder matching Calcite's std.nbt.encode_any ---
 def nbt_str(s):
@@ -23,6 +23,8 @@ def encode_tag(val):
         if kind == "int": return b"\x03" + struct.pack(">i", v)
         if kind == "float": return b"\x05" + struct.pack(">f", v)
         if kind == "str": return b"\x08" + nbt_str(v)
+        if kind == "list_double":
+            return b"\x09\x06" + struct.pack(f">i{len(v)}d", len(v), *v)
         if kind == "list_compound":
             return b"\x09\x0a" + struct.pack(">i", len(v)) + b"".join(encode_tag(comp(entry))[1:] for entry in v)
         if kind == "list_str":
@@ -134,15 +136,6 @@ def alpha_definitions(dump, ns, content):
 
     entries.extend(content)
 
-    # Entities
-    for e in dump["registries"].get("minecraft:entity_type", {}).get("custom", []):
-        if e["id"].startswith(ns + ":"):
-            entries.append(("entity_type", e["id"], encode_tag(comp({
-                "width": ("float", 0.6),
-                "height": ("float", 1.8),
-                "category": ("str", "misc"),
-            }))))
-
     # Menus
     for e in dump["registries"].get("minecraft:menu", {}).get("custom", []):
         if e["id"].startswith(ns + ":"):
@@ -233,6 +226,29 @@ def content_definitions(dump, runtime):
                 "minecraft:max_damage": ("int", int(it["max_damage"])),
             })
         by_namespace[ns].append(("item", it["id"], encode_tag(comp(idict))))
+
+    for entity in dump["registries"].get("minecraft:entity_type", {}).get("custom", []):
+        name = entity["id"]
+        ns = name.split(":")[0]
+        if "width" not in entity:
+            raise ValueError(f"Missing EntityType data for {name}. Regenerate the NeoForge dump.")
+        if entity["width"] < 0 or entity["height"] < 0:
+            raise ValueError(f"{name}: Calcite requires nonnegative entity dimensions")
+        if entity["tracking_range"] < 0 or entity["update_interval"] < 1:
+            raise ValueError(f"{name}: Calcite requires tracking_range >= 0 and update_interval >= 1")
+        by_namespace[ns].append(("entity_type", name, encode_tag(comp({
+            "width": ("float", entity["width"]),
+            "height": ("float", entity["height"]),
+            "eye_height": ("float", entity["eye_height"]),
+            "category": ("str", entity["category"]),
+            "tracking_range": ("int", entity["tracking_range"]),
+            "update_interval": ("int", entity["update_interval"]),
+            "fire_immune": ("byte", entity["fire_immune"]),
+            "summonable": ("byte", entity["summonable"]),
+            "sync_velocity": ("byte", entity["sync_velocity"]),
+            "saved": ("byte", entity["saved"]),
+            "held": ("list_double", entity["held"]),
+        }))))
     return by_namespace
 
 
@@ -298,6 +314,8 @@ def generate_alpha(dump, mods, neoforge):
 def generate_runtime(dump):
     content = content_definitions(dump, runtime=True)
     namespaces = sorted(content.keys() | dump["recipes"].keys())
+    if not namespaces and dump.get("worldgen"):
+        namespaces = ["calxforge_worldgen"]
     # Calcite checks the registry namespace against the manifest ID at registration.
     for ns in namespaces:
         if ns in {"minecraft", "calcite"} or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", ns):
@@ -316,6 +334,7 @@ def generate_runtime(dump):
         count = extract_runtime_recipes(ns, dump, plugin)
         print(f"[{ns}] entries={len(content[ns])} definitions.bin={size}B recipes={count}")
     extract_runtime_tags(dump, plugins)
+    extract_runtime_worldgen(dump, plugins)
     Path("runtime-plugins.txt").write_text("".join(f"{ns}\n" for ns in namespaces))
 
 

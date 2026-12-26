@@ -4,6 +4,7 @@ import com.mojang.authlib.GameProfile;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.tree.CommandNode;
 import com.mojang.logging.LogUtils;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -19,13 +20,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.network.protocol.Packet;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -42,6 +46,7 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.common.util.FakePlayer;
+import net.neoforged.neoforge.event.EventHooks;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.ServerChatEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
@@ -52,6 +57,7 @@ import org.slf4j.Logger;
 /** One authenticated Calcite session per player. All mod calls run on the Minecraft thread. */
 final class ModRuntime {
     private static final Logger LOG = LogUtils.getLogger();
+    static final boolean NATIVE = Boolean.getBoolean("calxforge.native");
     private final Path socket;
     private final Map<UUID, Player> players = new HashMap<>();
     private ServerSocketChannel listener;
@@ -62,7 +68,7 @@ final class ModRuntime {
         this.socket = socket;
         NeoForge.EVENT_BUS.addListener(EventPriority.HIGHEST, this::beforeCommands);
         NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, RuntimeInventory::captureDrop);
-        NeoForge.EVENT_BUS.addListener(this::start);
+        NeoForge.EVENT_BUS.addListener(NATIVE ? EventPriority.LOWEST : EventPriority.NORMAL, this::start);
         NeoForge.EVENT_BUS.addListener(this::stop);
     }
 
@@ -73,7 +79,7 @@ final class ModRuntime {
 
     private void start(ServerStartedEvent event) {
         MinecraftServer server = event.getServer();
-        server.getConnection().stopTcpServerListener();
+        if (!NATIVE) server.getConnection().stopTcpServerListener();
         try {
             BlobDumper.export(event);
             listener = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
@@ -81,7 +87,13 @@ final class ModRuntime {
         } catch (IOException | ReflectiveOperationException e) {
             throw new IllegalStateException("Cannot start the Calcite bridge", e);
         }
-        Thread.ofPlatform().daemon().name("CalxForge bridge").start(() -> serve(server));
+        Thread.ofPlatform().daemon().name("CalxForge bridge").start(() -> {
+            try {
+                serve(server);
+            } finally {
+                if (NATIVE) server.halt(false);
+            }
+        });
     }
 
     private void stop(ServerStoppingEvent event) {
@@ -93,18 +105,53 @@ final class ModRuntime {
             }
         }
         for (Player player : players.values()) {
-            NeoForge.EVENT_BUS.post(new PlayerEvent.PlayerLoggedOutEvent(player));
+            player.logout();
         }
         players.clear();
+        if (NATIVE) MachineRuntime.unloadAll();
     }
 
     // One exchange per connection. EOF delimits the response, so a timeout can never
     // cause a late response to be interpreted as the next player's result.
     private void serve(MinecraftServer server) {
+        if (!NATIVE) {
+            serve(server, null);
+            return;
+        }
+        try (var deadlines = new ScheduledThreadPoolExecutor(1, Thread.ofPlatform()
+                .daemon().name("CalxForge bridge timer").factory())) {
+            // Release completed requests immediately, even during tick sprints.
+            deadlines.setRemoveOnCancelPolicy(true);
+            serve(server, deadlines);
+        }
+    }
+
+    private void serve(MinecraftServer server, ScheduledThreadPoolExecutor deadlines) {
         while (listener.isOpen()) {
-            try (SocketChannel channel = listener.accept()) {
+            SocketChannel channel;
+            try {
+                channel = listener.accept();
+            } catch (IOException e) {
+                if (listener.isOpen()) LOG.error("Calcite listener failed", e);
+                return;
+            }
+            // Unix channels have no SO_TIMEOUT. A partial frame or a client
+            // that stops reading must not block the launcher's shutdown frame.
+            var timeout = deadlines == null ? null
+                    : deadlines.schedule(() -> closeStalled(channel), 2500, TimeUnit.MILLISECONDS);
+            try (channel) {
                 var in = new DataInputStream(Channels.newInputStream(channel));
                 int size = in.readInt();
+                // Native launchers reserve a zero-length frame for shutdown.
+                // Stop even if the launcher disconnects before receiving the ACK.
+                if (NATIVE && size == 0) {
+                    try {
+                        Channels.newOutputStream(channel).write(1);
+                    } catch (IOException e) {
+                        LOG.warn("Cannot acknowledge native worker shutdown", e);
+                    }
+                    return;
+                }
                 if (size <= 0 || size > 2097152) throw new IOException("Invalid event length");
                 byte[] request = new byte[size];
                 in.readFully(request);
@@ -116,7 +163,17 @@ final class ModRuntime {
                 }
             } catch (Exception e) {
                 if (listener.isOpen()) LOG.error("Calcite event failed", e);
+            } finally {
+                if (timeout != null) timeout.cancel(false);
             }
+        }
+    }
+
+    private static void closeStalled(SocketChannel channel) {
+        try {
+            channel.close();
+        } catch (IOException e) {
+            LOG.warn("Cannot close stalled Calcite connection", e);
         }
     }
 
@@ -125,6 +182,31 @@ final class ModRuntime {
         var out = new FriendlyByteBuf(Unpooled.buffer(256, 1048576));
         try {
             String event = in.readUtf(16);
+            if (NATIVE && event.equals("level_tick")) {
+                var dimension = ResourceKey.create(Registries.DIMENSION, Identifier.parse(in.readUtf()));
+                var world = server.getLevel(dimension);
+                long time = in.readLong();
+                boolean before = in.readBoolean();
+                if (world == null || in.isReadable()) throw new IllegalArgumentException("Invalid level tick");
+                server.getWorldData().overworldData().setGameTime(time);
+                // Calcite owns the tick budget. Mods may run their handlers, but there is
+                // no spare Java simulation time for background level work.
+                if (before) EventHooks.fireLevelTickPre(world, () -> false);
+                else EventHooks.fireLevelTickPost(world, () -> false);
+                return new byte[] {1};
+            }
+            if (NATIVE && event.equals("machine")) {
+                MachineRuntime.tick(server, in, out);
+                return ByteBufUtil.getBytes(out);
+            }
+            if (NATIVE && event.equals("machine_unload")) {
+                var dimension = ResourceKey.create(Registries.DIMENSION, Identifier.parse(in.readUtf()));
+                var world = server.getLevel(dimension);
+                var pos = new BlockPos(in.readInt(), in.readInt(), in.readInt());
+                if (world == null || in.isReadable()) throw new IllegalArgumentException("Invalid machine unload");
+                MachineRuntime.unload(world, pos);
+                return new byte[] {1};
+            }
             UUID id = in.readUUID();
             long session = in.readLong();
             String name = in.readUtf(16);
@@ -149,10 +231,17 @@ final class ModRuntime {
             player.experienceProgress = in.readFloat();
             player.totalExperience = in.readInt();
             var inventory = new RuntimeInventory(player, in);
+            var block = NATIVE ? switch (event) {
+                case "use_block", "menu_click", "menu_sync", "menu_close", "menu_payload" -> BlockInteraction.read(in);
+                default -> null;
+            } : null;
+            if (NATIVE && event.equals("join")) player.menus.configure(in);
+            var action = block == null ? null : player.menus.readAction(event, in);
             if (in.isReadable()) throw new IllegalArgumentException("Trailing player data");
             player.messages.clear();
             player.cooldowns.clear();
-            inventory.captureDrops(() -> handle(server, player, event, text, out));
+            if (NATIVE) player.menus.begin();
+            inventory.captureDrops(() -> handle(server, player, event, text, out, block, action));
             out.writeVarInt(player.messages.size());
             for (var message : player.messages) {
                 out.writeBoolean(message.overlay());
@@ -173,8 +262,8 @@ final class ModRuntime {
                 out.writeUtf(group.toString());
                 out.writeInt(ticks);
             });
-            byte[] bytes = new byte[out.readableBytes()];
-            out.readBytes(bytes);
+            if (NATIVE) player.menus.writeChanges(out);
+            byte[] bytes = ByteBufUtil.getBytes(out);
             if (event.equals("join")) players.put(id, player);
             return bytes;
         } finally {
@@ -190,7 +279,7 @@ final class ModRuntime {
                 if (player.session == session) throw new IllegalStateException("Duplicate session for " + id);
                 // A previous leave reply may have been lost. Only Calcite can admit a new session.
                 players.remove(id);
-                NeoForge.EVENT_BUS.post(new PlayerEvent.PlayerLoggedOutEvent(player));
+                player.logout();
             }
             player = new Player(world, new GameProfile(id, name), session);
         } else if (player == null || player.session != session) {
@@ -199,7 +288,8 @@ final class ModRuntime {
         return player;
     }
 
-    private void handle(MinecraftServer server, Player player, String event, String text, FriendlyByteBuf out) {
+    private void handle(MinecraftServer server, Player player, String event, String text,
+                        FriendlyByteBuf out, BlockInteraction block, Packet<?> action) {
         Component replacement = null;
         boolean cancelled = false;
         List<String> roots = List.of();
@@ -212,10 +302,18 @@ final class ModRuntime {
                         .map(CommandNode::getName).sorted().toList();
             }
             case "use_main" -> player.use(InteractionHand.MAIN_HAND);
+            case "use_block", "menu_click", "menu_sync", "menu_close", "menu_payload" -> {
+                if (block == null) throw new IllegalArgumentException("Expected a native block snapshot");
+                cancelled = player.menus.interact(event, block, action);
+            }
+            case "menu_abort" -> {
+                if (!NATIVE) throw new IllegalArgumentException("Expected native menu");
+                player.menus.abort();
+            }
             case "use_off" -> player.use(InteractionHand.OFF_HAND);
             case "leave" -> {
                 players.remove(player.getUUID());
-                NeoForge.EVENT_BUS.post(new PlayerEvent.PlayerLoggedOutEvent(player));
+                player.logout();
             }
             case "command" -> {
                 String root = text.split(" ", 2)[0];
@@ -245,6 +343,7 @@ final class ModRuntime {
 
     private static final class Player extends FakePlayer {
         final long session;
+        final MenuRuntime menus;
         final List<Message> messages = new ArrayList<>();
         final Map<Identifier, Integer> cooldowns = new HashMap<>();
         PermissionSet access = LevelBasedPermissionSet.forLevel(PermissionLevel.byId(0));
@@ -252,6 +351,12 @@ final class ModRuntime {
         Player(ServerLevel world, GameProfile profile, long session) {
             super(world, profile);
             this.session = session;
+            menus = NATIVE ? new MenuRuntime(this) : null;
+        }
+
+        void logout() {
+            if (NATIVE) menus.logout();
+            NeoForge.EVENT_BUS.post(new PlayerEvent.PlayerLoggedOutEvent(this));
         }
 
         void use(InteractionHand hand) {

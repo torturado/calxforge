@@ -18,11 +18,14 @@ import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.common.ClientboundUpdateTagsPacket;
 import net.minecraft.network.protocol.configuration.ClientboundRegistryDataPacket;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.TagNetworkSerialization;
 import net.minecraft.world.flag.FeatureFlags;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.config.ModConfigs;
+import net.neoforged.neoforge.common.CommonHooks;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
 import net.neoforged.neoforge.network.configuration.CheckExtensibleEnums;
 import net.neoforged.neoforge.network.payload.*;
@@ -72,6 +75,16 @@ public final class BlobDumper extends NetworkRegistry {
         // and let NeoForge serialize the extra data needed by client initializers.
         var packets = new ArrayList<byte[]>();
         if (Boolean.getBoolean("calxforge.runtime")) {
+            // Frozen registries use NeoForge's wire IDs. Dynamic registries retain
+            // Calcite's ordering, so leave their tags to Calcite.
+            var tags = new HashMap<>(TagNetworkSerialization.serializeTagsToNetwork(event.getServer().registries()));
+            var frozen = RegistryManager.getFrozenSnapshot();
+            tags.keySet().removeIf(key -> !frozen.containsKey(key.identifier()));
+            Files.write(OUTPUT.resolve("frozen_tags.bin"), encode(ClientboundUpdateTagsPacket.STREAM_CODEC,
+                    new ClientboundUpdateTagsPacket(tags)));
+            // The modded recipe book codec appends two booleans per extension
+            // in enum order, without sending a count.
+            Files.write(OUTPUT.resolve("recipe_tabs.bin"), new byte[2 * CommonHooks.MODDED_RECIPE_BOOK_TYPES.size()]);
             var access = event.getServer().registryAccess();
             RegistrySynchronization.packRegistries(access.createSerializationContext(NbtOps.INSTANCE),
                     access, Set.of(), (registry, entries) -> {

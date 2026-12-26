@@ -13,6 +13,8 @@ import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Unit;
+import net.minecraft.world.entity.EntityAttachment;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.*;
@@ -120,6 +122,8 @@ public class DumperMod {
                         eo.put("class", e.getValue().getClass().getName());
                         if (e.getValue() instanceof DataComponentType<?> component && !component.isTransient()) {
                             eo.put("codec", componentCodec(component));
+                        } else if (e.getValue() instanceof EntityType<?> type) {
+                            exportEntityType(type, eo);
                         }
                         custom.add(eo);
                     }
@@ -237,6 +241,7 @@ public class DumperMod {
             BlobDumper.export(event);
             if (Boolean.getBoolean("calxforge.runtime")) {
                 RecipeDumper.exportRuntime(event, root);
+                if (Boolean.getBoolean("calxforge.worldgen")) WorldgenDumper.exportRuntime(event, root);
             } else {
                 RecipeDumper.export(event);
             }
@@ -247,6 +252,24 @@ public class DumperMod {
         } finally {
             event.getServer().halt(false);
         }
+    }
+
+    // Read the registered defaults without constructing an entity or running its spawn logic.
+    private static void exportEntityType(EntityType<?> type, Map<String, Object> entry) {
+        var dimensions = type.getDimensions();
+        entry.put("width", dimensions.width());
+        entry.put("height", dimensions.height());
+        entry.put("eye_height", dimensions.eyeHeight());
+        entry.put("category", type.getCategory().getSerializedName());
+        entry.put("tracking_range", type.clientTrackingRange());
+        entry.put("update_interval", type.updateInterval());
+        entry.put("fire_immune", type.fireImmune());
+        entry.put("summonable", type.canSummon());
+        entry.put("sync_velocity", type.trackDeltas());
+        entry.put("saved", type.canSerialize());
+        // Entity.getVehicleAttachmentPoint uses the first vehicle attachment, rotated by yaw.
+        var held = dimensions.attachments().get(EntityAttachment.VEHICLE, 0, 0.0F);
+        entry.put("held", List.of(held.x(), held.y(), held.z()));
     }
 
     // Only identify known wire encodings. An unknown codec may consume an arbitrary
