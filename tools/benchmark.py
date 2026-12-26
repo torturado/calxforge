@@ -158,6 +158,7 @@ class Console:
         self.tail = deque(maxlen=12)
         self.worker_stopped = False
         self.clients = []
+        self.platforms_ready = False
 
     def send(self, command):
         self.process.stdin.write((command + "\n").encode())
@@ -169,6 +170,8 @@ class Console:
                 self.tail.append(text[:500])
                 if WORKER in text:
                     self.worker_stopped = True
+                if self.platforms_ready and "standing on air" in text:
+                    raise RuntimeError(text)
                 if any(error in text for error in ("Calcite event failed", "lost connection:",
                                                    " failed for Bench", "Machine batch failed", "Machine snapshot failed",
                                                    "Feature callback failed",
@@ -303,9 +306,15 @@ async def setup(console, args, native):
     if args.factory:
         console.send("forceload add 0 -64 63 -1")
         await console.expect("Marked 16 chunks")
-        await wait_loaded(console, chunk_grid(0, -64) + [(0, 0), (0, 16), (16, 0), (16, 16), (-5, -5), (-1, 0)])
-        console.send("fill -7 219 -7 -1 219 0 minecraft:stone")
-        await console.expect("Successfully filled ")
+        # Protocol clients send on-ground rotations. Support every group at its
+        # destination so the server doesn't repeatedly resend blocks below them.
+        platforms = [256 * group for group in range(args.groups)]
+        platform_chunks = [(x - 5, z) for x in platforms for z in (-5, 0)]
+        await wait_loaded(console, chunk_grid(0, -64) + [(0, 0), (0, 16), (16, 0), (16, 16)] + platform_chunks)
+        for x in platforms:
+            console.send(f"fill {x - 7} 219 -7 {x - 1} 219 0 minecraft:stone")
+            await console.expect("Successfully filled ")
+        console.platforms_ready = True
     console.send(f"fill 0 {y} 0 31 {y} 31 minecraft:hopper")
     await console.expect("filled 1024 block")
     for x in range(0, 32, 4):
@@ -353,40 +362,55 @@ def server_threads(processes):
         task = Path("/proc", str(process.pid), "task")
         kind = process_role(process)
         if kind == "calcite":
-            threads["main"] = task / str(process.pid) / "schedstat"
+            threads["main"] = [task / str(process.pid) / "schedstat"]
+            for name in task.glob("*/comm"):
+                try:
+                    label = name.read_text().strip()
+                except FileNotFoundError:
+                    continue
+                if label in {"Saver", "Chunk saver", "Save writer"}:
+                    threads.setdefault(label.lower().replace(" ", "_"), []).append(name.with_name("schedstat"))
         elif kind == "jvm":
             role = "main" if process == processes[0] else "worker"
             for name in task.glob("*/comm"):
                 try:
                     if name.read_text().strip() == "Server thread":
-                        threads[role] = name.with_name("schedstat")
+                        threads[role] = [name.with_name("schedstat")]
                         break
                 except FileNotFoundError:
                     # A JVM service thread may exit during enumeration.
                     continue
-    return {role: path for role, path in threads.items() if path.is_file()}
+    return threads
 
 
 def scheduling(threads):
     times = {}
-    for role, path in threads.items():
-        running, waiting, _ = map(int, path.read_text().split())
+    for role, paths in threads.items():
+        running = waiting = 0
+        try:
+            for path in paths:
+                used, queued, _ = map(int, path.read_text().split())
+                running += used
+                waiting += queued
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
         times[f"{role}_run_ns"] = running
         times[f"{role}_runqueue_ns"] = waiting
     return times
 
 
 def snapshot(processes):
-    cpu = 0.0
+    cpu = Counter()
     memory = dict(rss=0, pss=0, swap=0, jvm_pss=0, calcite_pss=0, supervisor_pss=0, other_pss=0)
     for process in processes:
         times = process.cpu_times()
-        cpu += times.user + times.system
+        role = process_role(process)
+        cpu[role] += times.user + times.system
         pages = process.memory_full_info()
         memory["rss"] += pages.rss
         memory["pss"] += pages.pss
         memory["swap"] += pages.swap
-        memory[f"{process_role(process)}_pss"] += pages.pss
+        memory[f"{role}_pss"] += pages.pss
     return cpu, memory
 
 
@@ -410,24 +434,44 @@ def resources(server, clients):
     end_cpu, end_memory = snapshot(current)
     client_cpu = sum(sum(client.cpu_times()[:2]) for client in clients) - client_start
     busy = end_host.user + end_host.system - host.user - host.system
-    sample.update(wall_s=elapsed, cpu_s=end_cpu - cpu, host_busy_cores=busy / elapsed,
-                  client_cpu_s=client_cpu, other_busy_cores=(busy - (end_cpu - cpu) - client_cpu) / elapsed)
+    server_cpu = end_cpu.total() - cpu.total()
+    sample.update(wall_s=elapsed, cpu_s=server_cpu, host_busy_cores=busy / elapsed,
+                  client_cpu_s=client_cpu, other_busy_cores=(busy - server_cpu - client_cpu) / elapsed)
+    for role, value in cpu.items():
+        sample[f"{role}_cpu_s"] = end_cpu[role] - value
     for key, value in memory.items():
         sample[f"{key}_mib"] = (value + end_memory[key]) / 2 / 2**20
     for key, value in before.items():
-        sample[key] = after[key] - value
+        if key in after:
+            sample[key] = after[key] - value
 
 
 async def read_progress(console, args, native, *, sample_meters=False):
+    # Console commands can straddle game ticks. Bracket every live factory
+    # reading so all meters and the machine counters refer to one game time.
+    if not (sample_meters and args.factory):
+        return await read_sample(console, args, native, sample_meters)
+    for _ in range(3):
+        sample = await read_sample(console, args, native, sample_meters)
+        end = await console.expect(r"The game time is (\d+) tick")
+        if sample[0] == int(end[1]):
+            return sample
+    raise RuntimeError("Could not read all factory meters during one tick")
+
+
+async def read_sample(console, args, native, sample_meters):
     meter = args.factory.get("meter") if args.factory and sample_meters else None
-    console.send("time query gametime")
+    commands = ["time query gametime"]
     if args.machine:
-        console.send(f"data get block -7 -60 -7 {args.meter}")
+        commands.append(f"data get block -7 -60 -7 {args.meter}")
     if meter:
         for origin in origins(args.factory):
-            console.send(f"{origin} run data get block {meter['position']} {meter['path']}")
+            commands.append(f"{origin} run data get block {meter['position']} {meter['path']}")
     if args.factory:
-        console.send("tick query")
+        commands.append("tick query")
+        if sample_meters:
+            commands.append("time query gametime")
+    console.send("\n".join(commands))
     clock = await console.expect(r"The game time is (\d+) tick")
     reading = None
     counters = {}
@@ -501,6 +545,38 @@ async def factory_sprint(console, args, native, index):
                 new_chunks=len(targets), **delta, **sample)
 
 
+async def live_window(console, args, native, server):
+    with resources(server, console.clients) as realtime:
+        start, before, counters, _ = await read_progress(console, args, native, sample_meters=True)
+        await asyncio.sleep(6)
+        end, after, final_counters, live = await read_progress(console, args, native, sample_meters=True)
+    ticks = end - start
+    realtime.update(ticks=ticks, tps=ticks / realtime["wall_s"], **counter_delta(counters, final_counters))
+    if ticks < 116 or ticks > 124:
+        raise RuntimeError(f"Expected six seconds at 20 TPS, got {realtime}")
+    if native and args.factory and realtime["machine_ticks"] != ticks:
+        raise RuntimeError(f"Expected a machine batch on every live tick, got {realtime}")
+    if args.machine:
+        realtime.update(meter_start=before, meter_end=after)
+        if abs(after - before - ticks * args.per_tick) > 2 * abs(args.per_tick):
+            raise RuntimeError(f"Machine did not keep up with game time: {realtime}")
+    if not args.factory:
+        console.send("tick query")
+        live = await console.expect(PERCENTILES)
+    console.send("list")
+    await console.expect(f"There are {args.players} of a max of ")
+    realtime.update(zip(("p50_mspt", "p95_mspt", "p99_mspt"), map(float, live.groups())))
+    meters = None
+    if args.factory and "meter" in args.factory:
+        rate = args.factory["meter"]["per_tick"]
+        progress = [b - a for a, b in zip(before, after, strict=True)]
+        if any(abs(change - ticks * rate) > 1 + 2 * abs(rate) for change in progress):
+            raise RuntimeError(f"Factory progress over {ticks} ticks: {before} to {after}")
+        meters = {"start": before, "end": after}
+        realtime.update(min_progress=min(progress), max_progress=max(progress))
+    return realtime, meters
+
+
 async def measure(console, args, native):
     server = psutil.Process(console.process.pid)
     samples = []
@@ -523,32 +599,24 @@ async def measure(console, args, native):
         await asyncio.sleep(2)
     else:
         await arm_machine(console, args)
-    with resources(server, console.clients) as realtime:
-        start, before, counters, _ = await read_progress(console, args, native, sample_meters=True)
-        await asyncio.sleep(6)
-        end, after, final_counters, live = await read_progress(console, args, native, sample_meters=True)
-    ticks = end - start
-    realtime.update(ticks=ticks, tps=ticks / realtime["wall_s"], **counter_delta(counters, final_counters))
-    if ticks < 116 or ticks > 124:
-        raise RuntimeError(f"Expected six seconds at 20 TPS, got {realtime}")
-    if args.machine:
-        realtime.update(meter_start=before, meter_end=after)
-        if abs(after - before - ticks * args.per_tick) > 2 * abs(args.per_tick):
-            raise RuntimeError(f"Machine did not keep up with game time: {realtime}")
-    if not args.factory:
-        console.send("tick query")
-        live = await console.expect(PERCENTILES)
-    console.send("list")
-    await console.expect(f"There are {args.players} of a max of ")
-    realtime.update(zip(("p50_mspt", "p95_mspt", "p99_mspt"), map(float, live.groups())))
+    realtime, meters = await live_window(console, args, native, server)
     result = dict(sprints=samples, realtime=realtime)
-    if args.factory and "meter" in args.factory:
-        rate = args.factory["meter"]["per_tick"]
-        progress = [b - a for a, b in zip(before, after, strict=True)]
-        if any(abs(change - ticks * rate) > 1 + 2 * abs(rate) for change in progress):
-            raise RuntimeError(f"Factory progress over {ticks} ticks: {before} to {after}")
-        result["live_meters"] = {"start": before, "end": after}
-        realtime.update(min_progress=min(progress), max_progress=max(progress))
+    if meters:
+        result["live_meters"] = meters
+    if args.flush_control:
+        # Keep the same machines and players. Charge the flush separately so
+        # the two live windows show how much background work persists.
+        console.send("tick freeze")
+        await console.expect("The game is frozen")
+        with resources(server, console.clients) as flush:
+            console.send("save-all flush")
+            await console.expect("Saved the game", 180)
+        console.send("tick unfreeze")
+        await console.expect("The game is running normally")
+        after_flush, meters = await live_window(console, args, native, server)
+        result.update(flush=flush, after_flush=after_flush)
+        if meters:
+            result["after_flush_meters"] = meters
     if args.machine or args.factory:
         # Finish this batch outside the real-time sample and verify the same output.
         console.send(f"tick sprint {args.ticks}")
@@ -629,6 +697,11 @@ async def trial(args, native):
                 raise
 
 
+def sample_medians(rows):
+    return {key: statistics.median(row[key] for row in rows)
+            for key in rows[0] if all(key in row for row in rows)}
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, required=True)
@@ -644,12 +717,16 @@ async def main():
     parser.add_argument("--factory", type=Path, metavar="PATH",
                         help="normal-world JSON: chains (1–16), setup (relative setblock/fill commands), "
                              "output (relative container position), expect (final block predicate)")
+    parser.add_argument("--flush-control", action="store_true",
+                        help="with --factory, repeat the live window after a measured save-all flush")
     parser.add_argument("--machine", help="block with initial NBT for each sprint")
     parser.add_argument("--feeder", help="hopper with its input inventory")
     parser.add_argument("--expect-machine", help="block predicate matching the completed output")
     parser.add_argument("--meter", help="numeric block data path measuring work during live ticks")
     parser.add_argument("--per-tick", type=int, help="expected signed change of that value per tick")
     args = parser.parse_args()
+    if args.flush_control and not args.factory:
+        parser.error("--flush-control requires --factory")
     if args.players is None:
         args.players = 32 if args.factory else 16
     if not 1 <= args.client_processes <= args.players:
@@ -698,9 +775,11 @@ async def main():
     for name, trials in results.items():
         samples = [sample for trial in trials for sample in trial["sprints"]]
         medians[name] = {}
-        for phase, rows in [("sprints", samples), ("realtime", [trial["realtime"] for trial in trials])]:
-            medians[name][phase] = {key: statistics.median(row[key] for row in rows)
-                                    for key in rows[0] if all(key in row for row in rows)}
+        phases = ["realtime", "flush", "after_flush"] if args.flush_control else ["realtime"]
+        medians[name]["sprints"] = sample_medians(samples)
+        for phase in phases:
+            rows = [trial[phase] for trial in trials]
+            medians[name][phase] = sample_medians(rows)
     print(json.dumps(dict(arguments=vars(args), jars=jars, jvm=native_jvm(), cpus=sorted(os.sched_getaffinity(0)),
                           medians=medians, trials=results), indent=2, default=str))
 

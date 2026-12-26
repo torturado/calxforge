@@ -176,7 +176,7 @@ The native `tick query` counters are cumulative. The runner reports differences 
 
 The runner reports client CPU separately. It estimates `other_busy_cores` by subtracting server and client CPU seconds from host user and system time and dividing by elapsed seconds. The host can still schedule unrelated work on either CPU set.
 
-The PSS breakdown covers the JVM, Calcite game process, Calcite supervisor and remaining processes including the launcher. Each sample uses the same endpoints as total PSS. When Linux exposes per-thread `schedstat`, the runner records execution time (`main_run_ns`) and time runnable in the CPU queue (`main_runqueue_ns`) for the game thread. Native runs also report the worker's server thread under `worker_*`. Run queue time excludes blocking on sockets, locks and timers.
+The CPU and PSS breakdown covers the JVM, Calcite game process, Calcite supervisor and remaining processes including the launcher. Each sample uses the same endpoints as the totals. When Linux exposes per-thread `schedstat`, the runner records execution time (`main_run_ns`) and time runnable in the CPU queue (`main_runqueue_ns`) for the game thread. Native runs also report the worker's server thread under `worker_*` and aggregate the `Saver`, `Chunk saver` and `Save writer` threads present at the start of each sample. Groups with missing end readings are omitted. Run queue time excludes blocking on sockets, locks and timers.
 
 After two seconds at normal speed the runner reads every chamber's progress at both ends of a six-second window. Each chamber should advance 0.6 units per tick, with one unit of rounding and two ticks of timing tolerance. The runner verifies the contents of all chests again after a final sprint outside this interval.
 
@@ -203,21 +203,27 @@ In an earlier full-snapshot run with the default collector and shared client cor
 
 ### Factory with eight player groups and XP Tome
 
-We repeated the normal-world factory workload on `755ac18` with four players per group, spaced 256 blocks apart. Clients alternated sneaking and normal item use. The runner verified 0 and 100 XP on the first player in each trial.
+We repeated the normal-world factory workload with four players per group, spaced 256 blocks apart. Clients alternated sneaking and normal item use. The runner verified 0 and 100 XP on the first player in each trial. An earlier setup at `755ac18` only placed a floor under the first group. NeoForge repeatedly resent blocks beneath the other groups. The runner now builds a platform under every group and fails on standing-in-air warnings after setup.
 
 ```sh
 CALXFORGE_GC=serial taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py \
   --dist /path/to/extended/dist --neoforge /path/to/extended/server \
   --players 32 --client-processes 4 --client-cpus 12,13,14,15 --groups 8 \
-  --use-item xpbook:xp_tome --ticks 1800 --runs 2 --sprints 2 --factory stress.json > spread.json
+  --use-item xpbook:xp_tome --ticks 1800 --runs 2 --sprints 2 --factory stress.json --flush-control > spread.json
 ```
 
-| Server | Sprint CPU (s) | Sprint PSS (MiB) | Sprint MSPT | Elapsed (s) | Live CPU (s) | Live PSS (MiB) | Live P95 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| NeoForge | 22.82 | 2,053.4 | 4.305 | 8.55 | 4.48 | 2,089.5 | 29.6 |
-| Calcite | 20.16 | 1,475.6 | 4.305 | 8.02 | 6.33 | 1,439.4 | 26.8 |
+Repeat with `CALXFORGE_GC=default` for the JVM's default collector. The optional `--flush-control` flag adds a second six-second window with the same players and machines. Between windows the runner freezes the game, measures `save-all flush` through the server's acknowledgement, then resumes play. Each live reading brackets the chamber meters and tick counters with two game-time queries and retries if the tick changed. Use a meter that advances continuously for both windows and the initial two seconds of play. A recipe that resets its meter during this interval can fail the progress check.
 
-These are medians across four timed sprints and two six-second live windows per server. All eight sprints produced 120 dust and loaded 16 requested chunks. All four live windows advanced 121 ticks and the 12 chambers each gained 72 or 73 progress units. Sprint CPU fell 11.7% and PSS fell 28.1%. Sprint MSPT tied. Live CPU increased 41.5%. The small sample and differences between workloads limit extrapolation to other packs.
+The following medians use the server at `bfc3e67` with the corrected runner, four timed sprints and two samples of each live window per server and collector. Compilation and local gameplay checks ran on other cores during parts of these trials.
+
+| GC | Server | Sprint CPU (s) | PSS (MiB) | MSPT | Elapsed (s) | Live CPU (s) | Flush CPU (s) | Next live CPU (s) | Live P95 (ms) | Next P95 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Serial | NeoForge | 21.825 | 2163.6 | 4.665 | 9.116 | 4.110 | 1.015 | 5.100 | 24.60 | 26.60 |
+| Serial | Calcite | 22.895 | 1474.5 | 5.310 | 9.843 | 6.670 | 0.585 | 5.965 | 25.80 | 24.50 |
+| Default | NeoForge | 22.675 | 1887.6 | 4.520 | 8.911 | 4.310 | 1.080 | 5.445 | 28.95 | 26.55 |
+| Default | Calcite | 22.160 | 1770.4 | 5.130 | 9.504 | 7.450 | 0.615 | 6.040 | 25.30 | 23.80 |
+
+All 16 sprints produced 120 dust and loaded 16 requested chunks. Each of the 16 live windows advanced 121 ticks. Every chamber gained 72 or 73 progress units. Calcite used less PSS with both collectors and more CPU during live play. Its sprint MSPT rose with both collectors. With Serial GC the combined runtime of the two native saver thread groups fell from 1.98 to 1.38 seconds between the live windows, while NeoForge CPU rose from 4.11 to 5.10 seconds. Changes in recipe progress and concurrent activity also affect this comparison.
 
 ### Flat-world control with separate client cores
 
