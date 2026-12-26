@@ -245,13 +245,21 @@ final class ModRuntime {
                 if (in.isReadable()) throw new IllegalArgumentException("Trailing player data");
                 inventory.runAction(() -> handle(server, player, event, text, out, block, action));
             };
-            if (NATIVE && event.equals("play_payload")) {
-                if (!BlockInteraction.withoutTerrain(dispatch)) {
-                    // A distinct reply instead of a partial player or packet delta.
-                    return new byte[] {2};
+            var preview = NATIVE && event.equals("play_payload")
+                    ? InteractionRegion.read(in, player.blockPosition(), null) : null;
+            try {
+                if (preview == null) {
+                    dispatch.run();
+                } else {
+                    preview.run(world, () -> {
+                        dispatch.run();
+                        return false;
+                    });
                 }
-            } else {
-                dispatch.run();
+            } catch (RuntimeException e) {
+                var region = block == null ? preview : block.region();
+                if (region == null || !region.rejected()) throw e;
+                return new byte[] {2};
             }
             out.writeVarInt(player.messages.size());
             for (var message : player.messages) {
@@ -273,7 +281,11 @@ final class ModRuntime {
                 out.writeUtf(group.toString());
                 out.writeInt(ticks);
             });
-            if (NATIVE) player.menus.writeChanges(out);
+            if (NATIVE) {
+                player.menus.writeChanges(out);
+                if (block == null) out.writeVarInt(0);
+                else block.writePlacements(out);
+            }
             byte[] bytes = ByteBufUtil.getBytes(out);
             if (event.equals("join")) players.put(id, player);
             return bytes;

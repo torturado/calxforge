@@ -35,17 +35,20 @@ The build starts a temporary NeoForge server to export registries, tags, recipes
 - Calcite owns the game clock, terrain, chunk loading and storage, entity simulation, physics, redstone, network connections and player state. It serves the NeoForge handshake, including frozen registry IDs, synced tags and extended recipe book settings.
 - The [Java adapter](tools/dumper/src/com/calcite/dumper/WorkerServerMixin.java) initializes NeoForge and the dimension contexts required by mods. It skips dedicated server listeners, spawn preparation and the game loop, rejects chunk tickets and waits for callbacks. At shutdown it reports the tick and loaded chunk counts. Back up `world/` and `neoforge/` together. Mods can store data in `neoforge/worker-data/`.
 - The [event bridge](runtime.patch) runs original login, logout, command, chat and item handlers. Calcite sends a player snapshot and applies validated results. [Block interactions](native.patch) involving modded items or blocks also run NeoForge's right-click and first-use hooks. A partial veto stops the entire click.
+- For a mod tool used on a plain vanilla block, Calcite supplies a 9×9×9 view centered on the hit. The [worker](tools/dumper/src/com/calcite/dumper/InteractionRegion.java) runs the item's original `useOn` and stages up to 64 simple vanilla cubes in air. Calcite checks the full batch for build permissions, obstructions and world bounds before applying block and inventory changes. A registered Calcite block-place listener prevents these batches.
 - Calcite schedules server and level events and batches [mod block entity tickers](tools/machines.calx) by dimension. The worker exposes the scheduled machines to one another, including sided capabilities, adjacent states, vertical clearance and redstone power. A native hopper can offer one item or pull one from the machine above into an empty slot. Calcite validates the reply and saves machine and client data with the chunk.
 - The worker keeps block entities alive between ticks. Calcite sends a revision with current inputs, neighbors and power. Each batch runs the level's Pre and Post events around the mod tickers, including empty batches for ticking levels without machines. Server events bracket the active levels.
 - The worker returns full save data on first load, a block state change, a hopper transfer or a recovery journal checkpoint. Other ticks can update the client independently. Reads, menus, saves, unload and shutdown request outstanding data in pages of up to 1 MiB. Calcite defers saves and unloads when a live revision is unavailable. A missing reference can be rebuilt from a current checkpoint.
 - [Play packets and menus](tools/dumper/src/com/calcite/dumper/MenuRuntime.java) use the mod's original handlers and packet codecs. At login the worker dispatches NeoForge's datapack sync event and sends the requested recipes. Calcite forwards negotiated channels for each session. Open menus receive a fresh snapshot of the target block after a range check.
 - The build exports entity type properties and reads registered feature placements after biome modifiers. Calcite generates compatible placements in vanilla biomes. Check the build's `[worldgen]` messages for unsupported codecs.
 
-**Coverage limits.** A block interaction outside a machine region sees its target only. The region projects scheduled mod block entities, their six neighbors and the eight blocks above each machine. Missing positions in that view read as air. Vanilla inventories remain native. General world writes, direct access to adjacent vanilla inventories, custom mob AI and arbitrary spawning need further support. The adapter handles a subset of component and recipe codecs. Play replies are synchronous and scoped to the current player. A standalone payload that tries to access terrain is rejected and Calcite resends the inventory. Custom biomes and anonymous features are outside the exporter. JVM mixins affect Java code only.
+**Coverage limits.** Standalone play payloads get a read-only 9×9×9 view centered on the player. Both interaction views exclude hidden blocks, unloaded terrain and block entities. An unsupported block read or write discards the reply and resynchronizes the inventory. Other block clicks see the target or a machine region. The machine region projects scheduled mod block entities, their six neighbors and the eight blocks above each machine. Missing positions in that view read as air. Vanilla inventories remain native. General world writes, direct access to adjacent vanilla inventories, custom mob AI and arbitrary spawning need further support. The adapter handles a subset of component and recipe codecs. Play replies are synchronous and scoped to the current player. Custom biomes and anonymous features are outside the exporter. JVM mixins affect Java code only.
 
 ### Native verification
 
 With JEI, Mezz Config, SecurityCraft, GraveStone and Construction Sticks installed, the graphical client displayed SecurityCraft's 90-page manual. Its 22,322-byte payload matched stock NeoForge. JEI denied item delivery in survival and added 64 oak logs to hotbar slot nine in creative. A concurrent protocol client without negotiated JEI channels received no items. Another client's out-of-menu terrain request was rejected and its next JEI action succeeded.
+
+The graphical client previewed three blocks on a stone wall with a wooden Construction Stick. A survival click placed all three, consumed three of 16 stones and added three damage to the tool. Stock NeoForge and Calcite also agreed with one stone, no stone and creative mode. On Calcite an armor stand or a chest in the way rejected the entire batch. Removing the obstruction allowed the next click. Blocks, tool damage and the remaining 13 stones survived a save and restart.
 
 We tested the extended Uton pack below over offline loopback with an unmodified graphical Minecraft Java 26.4.1 client running NeoForge and 25 client JARs. The server used 16 original pack JARs plus the adapter. A hopper supplied 20 iron ores to an enrichment chamber. The player took 40 iron dust through the original menu. After restart the inventory, seven XP and 80,000 energy remained. The menu's redstone control switched to high via a custom payload. The machine waited 500 ticks for power, then processed two more ores into four dust. The worker reported zero server ticks and zero loaded chunks at shutdown.
 
@@ -197,6 +200,24 @@ The host was busy with other work using an estimated 9.6–13.6 logical CPUs. Wi
 Across the four repeat sprints with default GC, the worker JVM averaged 1,028.5 MiB. The game process, supervisor and launcher together added 435.6 MiB. With Serial GC those values were 736.7 and 443.3 MiB. The initial runs measured only total PSS.
 
 In an earlier full-snapshot run with the default collector and shared client cores, Calcite used 17.565 CPU seconds and 1,646.0 MiB PSS at 4.205 MSPT. NeoForge used 13.260 seconds and 1,444.6 MiB at 2.065 MSPT. That pilot checked sprint output only. With the direct queue and live checkpoints, NBT per machine tick fell from 843.8 to 99.5 bytes. The socket call took 21.35 µs per machine tick including Java execution. The 9.97 µs outside Java include copying, dispatch and scheduling. The variation in MSPT between starts exceeds the cost of this interval.
+
+### Factory with eight player groups and XP Tome
+
+We repeated the normal-world factory workload on `755ac18` with four players per group, spaced 256 blocks apart. Clients alternated sneaking and normal item use. The runner verified 0 and 100 XP on the first player in each trial.
+
+```sh
+CALXFORGE_GC=serial taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py \
+  --dist /path/to/extended/dist --neoforge /path/to/extended/server \
+  --players 32 --client-processes 4 --client-cpus 12,13,14,15 --groups 8 \
+  --use-item xpbook:xp_tome --ticks 1800 --runs 2 --sprints 2 --factory stress.json > spread.json
+```
+
+| Server | Sprint CPU (s) | Sprint PSS (MiB) | Sprint MSPT | Elapsed (s) | Live CPU (s) | Live PSS (MiB) | Live P95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NeoForge | 22.82 | 2,053.4 | 4.305 | 8.55 | 4.48 | 2,089.5 | 29.6 |
+| Calcite | 20.16 | 1,475.6 | 4.305 | 8.02 | 6.33 | 1,439.4 | 26.8 |
+
+These are medians across four timed sprints and two six-second live windows per server. All eight sprints produced 120 dust and loaded 16 requested chunks. All four live windows advanced 121 ticks and the 12 chambers each gained 72 or 73 progress units. Sprint CPU fell 11.7% and PSS fell 28.1%. Sprint MSPT tied. Live CPU increased 41.5%. The small sample and differences between workloads limit extrapolation to other packs.
 
 ### Flat-world control with separate client cores
 

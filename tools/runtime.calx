@@ -11,6 +11,7 @@ import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
 import std.env.{variable}
 import std.net.{Event, Net}
 import std.time.{Instant}
+import world.pos.{BlockPos}
 
 pub struct ModMenu {
     pub id: i32
@@ -25,6 +26,7 @@ pub struct BlockInteraction {
     pub hit: ServerboundUseItemOn
     pub state: Tag
     pub entity: Tag?
+    pub region: List<u8> = []
     pub click: ServerboundContainerClick? = none
 }
 
@@ -42,6 +44,7 @@ impl BlockInteraction {
         w.bool(self.hit.border)
         w.nbt(self.state)
         if let entity = self.entity { w.nbt(entity) } else { w.u8(0) }
+        if self.region.is_empty() { w.varint(0) } else { w.raw(self.region) }
         if let click = self.click { click.write(mut w) }
     }
 }
@@ -65,6 +68,7 @@ pub struct ModResult {
     pub saved: JavaHashMap<String, Tag>? = none
     pub shown: JavaHashMap<String, Tag>? = none
     pub packets: List<List<u8>> = []
+    pub placements: List<(BlockPos, Tag)> = []
 }
 
 fn stack(r: mut Reader, items: ItemCodecs, depth: i32) -> Tag ! DecodeError {
@@ -163,6 +167,12 @@ fn decode(data: own List<u8>, items: ItemCodecs) -> ModResult ! DecodeError {
             if packet.is_empty() { fail DecodeError { message: "Empty mod packet" } }
             result.packets.push(packet)
         }
+        let placements = try r.count(64)
+        for _ in 0..placements {
+            let pos = BlockPos { x: try r.i32(), y: try r.i32(), z: try r.i32() }
+            let state = try r.nbt(Accounter.new(65536, 2))
+            result.placements.push((pos, state))
+        }
     }
     if r.left() != 0 { fail DecodeError { message: "Unexpected bytes in mod response" } }
     return result
@@ -202,10 +212,10 @@ pub fn worker_call(socket: String, data: List<u8>, timeout_ms: u64 = 2500) -> Li
     return result
 }
 
-pub fn mod_event(socket: String, data: List<u8>, items: ItemCodecs, standalone_payload: bool = false) -> ModResult? {
+pub fn mod_event(socket: String, data: List<u8>, items: ItemCodecs, can_reject_terrain: bool = false) -> ModResult? {
     let bytes = worker_call(socket, data) else return none
-    // A standalone handler that needs a world view returns no player delta.
-    if standalone_payload and bytes.len() == 1 and bytes[0] == 2 {
+    // Unsupported terrain access returns no player or world delta.
+    if can_reject_terrain and bytes.len() == 1 and bytes[0] == 2 {
         return some(ModResult { terrain_unavailable: true })
     }
     let ok(decoded) = decode(bytes, items) else return none

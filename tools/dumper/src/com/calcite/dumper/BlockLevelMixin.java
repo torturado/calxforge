@@ -8,6 +8,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.FluidState;
@@ -20,7 +21,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(Level.class)
 abstract class BlockLevelMixin implements LevelAccessor {
     @Override public long getGameTime() {
-        var view = BlockInteraction.activeView((Level) (Object) this);
+        var view = BlockInteraction.view((Level) (Object) this);
         return view == null ? LevelAccessor.super.getGameTime() : view.gameTime();
     }
 
@@ -51,8 +52,28 @@ abstract class BlockLevelMixin implements LevelAccessor {
             at = @At("HEAD"), cancellable = true)
     private void calxforge$chunk(int x, int z, ChunkStatus status, boolean create, CallbackInfoReturnable<ChunkAccess> ci) {
         if (BlockInteraction.view((Level) (Object) this) == null) return;
-        if (create) throw new UnsupportedOperationException("Cannot create chunks in a native snapshot");
+        if (create) throw BlockInteraction.unsupported("Cannot create chunks in a native snapshot");
         ci.setReturnValue(null);
+    }
+
+    // CommonHooks.onPlaceItemIntoWorld fetches a chunk solely for markAndNotifyBlock
+    // after the place events succeed. Calcite notifies neighbors after the batch commits.
+    @Inject(method = "getChunkAt", at = @At("HEAD"), cancellable = true)
+    private void calxforge$placementChunk(BlockPos pos, CallbackInfoReturnable<LevelChunk> ci) {
+        var level = (Level) (Object) this;
+        var view = BlockInteraction.view(level);
+        if (view == null || view.region() == null || !view.region().writable || level.captureBlockSnapshots) return;
+        view.block(pos);
+        ci.setReturnValue(null);
+    }
+
+    @Inject(method = "markAndNotifyBlock", at = @At("HEAD"), cancellable = true)
+    private void calxforge$placementUpdate(BlockPos pos, LevelChunk chunk, BlockState before, BlockState after,
+                                          int flags, int recursion, CallbackInfo ci) {
+        var view = BlockInteraction.view((Level) (Object) this);
+        if (view == null || view.region() == null) return;
+        view.block(pos);
+        ci.cancel();
     }
 
     @Override public boolean hasNeighborSignal(BlockPos pos) {
@@ -96,6 +117,10 @@ abstract class BlockLevelMixin implements LevelAccessor {
         var level = (Level) (Object) this;
         var view = BlockInteraction.view(level);
         if (view == null) return;
+        if (view.region() != null) {
+            ci.setReturnValue(view.region().setBlock(level, pos, state, flags));
+            return;
+        }
         var block = view.block(pos);
         if (!view.ticking() || block.entity() == null || block.state().getBlock() != state.getBlock()
                 || !block.entity().isValidBlockState(state)) {

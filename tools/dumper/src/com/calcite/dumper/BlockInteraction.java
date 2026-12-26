@@ -2,7 +2,6 @@ package com.calcite.dumper;
 
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -13,9 +12,12 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -24,7 +26,8 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.common.CommonHooks;
 
 /** The NeoForge hooks preceding native block use. The worker never installs a block in a chunk. */
-public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockState state, CompoundTag tag) {
+public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockState state, CompoundTag tag,
+                               InteractionRegion region) {
     public record Snapshot(BlockState initialState, BlockEntity entity, int power) {
         private static final Snapshot AIR = new Snapshot(Blocks.AIR.defaultBlockState(), null, 0);
 
@@ -38,19 +41,24 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
     }
 
     public record View(Map<BlockPos, Snapshot> blocks, Set<Long> chunks, Map<Long, Integer> heights, long gameTime,
-                       boolean ticking, boolean single) {
+                       boolean ticking, boolean single, InteractionRegion region) {
+        View(Map<BlockPos, Snapshot> blocks, Set<Long> chunks, Map<Long, Integer> heights, long gameTime,
+             boolean ticking, boolean single) {
+            this(blocks, chunks, heights, gameTime, ticking, single, null);
+        }
+
         static View single(BlockPos pos, Snapshot block, long time) {
             return new View(Map.of(pos, block), Set.of(ChunkPos.pack(pos)), Map.of(), time, false, true);
         }
 
         View at(long time, boolean ticking) {
-            return new View(blocks, chunks, heights, time, ticking, single);
+            return new View(blocks, chunks, heights, time, ticking, single, region);
         }
 
         public Snapshot block(BlockPos pos) {
             var block = blocks.get(pos);
             if (block != null) return block;
-            if (single) throw new UnsupportedOperationException("Block outside native snapshot at " + pos);
+            if (single || region != null) throw unsupported("Block outside native snapshot at " + pos);
             return Snapshot.AIR;
         }
 
@@ -64,25 +72,20 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
     }
 
     static final ScopedValue<Map<Level, View>> ACTIVE = ScopedValue.newInstance();
-    private static final ScopedValue<AtomicBoolean> WITHOUT_TERRAIN = ScopedValue.newInstance();
 
-    // A standalone payload has no authoritative block position. Reject the
-    // entire result even if the mod catches the exception inside its handler.
-    static boolean withoutTerrain(Runnable action) {
-        var attempted = new AtomicBoolean();
-        try {
-            ScopedValue.where(WITHOUT_TERRAIN, attempted).run(action);
-        } catch (RuntimeException e) {
-            if (!attempted.get()) throw e;
-        }
-        return !attempted.get();
+    // WorkerTicketMixin also intercepts requests made directly through the chunk source.
+    public static void checkTerrainAccess() {
+        if (ACTIVE.isBound()) throw unsupported("Cannot load chunks in a native snapshot");
     }
 
-    public static void checkTerrainAccess() {
-        if (WITHOUT_TERRAIN.isBound()) {
-            WITHOUT_TERRAIN.get().set(true);
-            throw new UnsupportedOperationException("Play payload requires native terrain");
+    public static UnsupportedOperationException unsupported(String message) {
+        var failure = new UnsupportedOperationException(message);
+        if (ACTIVE.isBound()) {
+            for (var view : ACTIVE.get().values()) {
+                if (view.region() != null) view.region().reject(failure);
+            }
         }
+        return failure;
     }
 
     static BlockInteraction read(FriendlyByteBuf in) {
@@ -92,30 +95,32 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
         var location = Vec3.atLowerCornerOf(pos).add(in.readFloat(), in.readFloat(), in.readFloat());
         var hit = new BlockHitResult(location, face, pos, in.readBoolean(), in.readBoolean());
         var state = in.readWithCodec(NbtOps.INSTANCE, BlockState.FULL_CODEC, NbtAccounter.defaultQuota());
-        return new BlockInteraction(hand, hit, state, MachineRuntime.readSaved(in));
+        var tag = MachineRuntime.readSaved(in);
+        var region = InteractionRegion.read(in, pos, state);
+        if (region != null && tag != null) throw new IllegalArgumentException("Unexpected block entity in placement region");
+        return new BlockInteraction(hand, hit, state, tag, region);
+    }
+
+    void writePlacements(FriendlyByteBuf out) {
+        if (region == null) out.writeVarInt(0);
+        else region.writeChanges(out);
     }
 
     public static View view(Level level) {
-        checkTerrainAccess();
-        return activeView(level);
-    }
-
-    // The level clock is supplied by Calcite even when there is no block view.
-    public static View activeView(Level level) {
         if (!ACTIVE.isBound()) return null;
         var view = ACTIVE.get().get(level);
-        if (view == null) throw new UnsupportedOperationException("Outside native dimension");
+        if (view == null) throw unsupported("Outside native dimension");
         return view;
     }
 
     public static void rejectWrite() {
-        checkTerrainAccess();
-        if (ACTIVE.isBound()) throw new UnsupportedOperationException("Native block snapshot is read-only");
+        if (ACTIVE.isBound()) throw unsupported("Native block snapshot is read-only");
     }
 
     boolean interact(ServerPlayer player) {
         var level = player.level();
         var pos = hit.getBlockPos();
+        if (region != null) return region.run(level, () -> dispatch(player));
         if (tag != null && !BuiltInRegistries.BLOCK.getKey(state.getBlock()).getNamespace().equals("minecraft")) {
             var entity = MachineRuntime.machine(level, pos, state, tag);
             return MachineRuntime.withMachine(entity, () -> interact(player, entity));
@@ -155,6 +160,24 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
         if (event.isCanceled() || event.getUseBlock().isFalse() || event.getUseItem().isFalse()) return true;
         if (player.isSpectator()) return false;
         var stack = player.getItemInHand(hand);
-        return stack.onItemUseFirst(new UseOnContext(player, hand, hit)) != InteractionResult.PASS;
+        var context = new UseOnContext(player, hand, hit);
+        if (stack.onItemUseFirst(context) != InteractionResult.PASS) return true;
+        // A block subclass can consume the click before Item.useOn. Leave that
+        // ordering to Calcite for doors, buttons and other interactive targets.
+        if (region == null || state.getBlock().getClass() != Block.class
+                || (player.gameMode() != GameType.SURVIVAL && player.gameMode() != GameType.CREATIVE)
+                || stack.isEmpty() || stack != player.getItemInHand(hand) || stack.getItem() instanceof BlockItem
+                || BuiltInRegistries.ITEM.getKey(stack.getItem()).getNamespace().equals("minecraft")
+                || !BuiltInRegistries.BLOCK.getKey(state.getBlock()).getNamespace().equals("minecraft")
+                || (!event.getUseItem().isTrue() && player.getCooldowns().isOnCooldown(stack))) return false;
+
+        int count = stack.getCount();
+        var result = stack.useOn(context);
+        if (player.hasInfiniteMaterials()) {
+            stack.setCount(count);
+        } else if (result instanceof InteractionResult.Success success && success.heldItemTransformedTo() != null) {
+            player.setItemInHand(hand, success.heldItemTransformedTo());
+        }
+        return result != InteractionResult.PASS;
     }
 }
