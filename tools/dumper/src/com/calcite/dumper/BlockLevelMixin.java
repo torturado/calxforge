@@ -20,7 +20,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(Level.class)
 abstract class BlockLevelMixin implements LevelAccessor {
     @Override public long getGameTime() {
-        var view = BlockInteraction.view((Level) (Object) this);
+        var view = BlockInteraction.activeView((Level) (Object) this);
         return view == null ? LevelAccessor.super.getGameTime() : view.gameTime();
     }
 

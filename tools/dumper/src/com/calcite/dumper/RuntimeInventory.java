@@ -36,9 +36,13 @@ final class RuntimeInventory {
         for (int slot = 0; slot < SLOT_COUNT; slot++) inventory.setItem(slot, before.get(slot).copy());
     }
 
-    // Overflow from synchronous player actions belongs in Calcite.
-    void captureDrops(Runnable action) {
+    // Collect drops and outbound packets only for the current player callback.
+    void runAction(Runnable action) {
         ScopedValue.where(ACTIVE, this).run(action);
+    }
+
+    static boolean handling(ServerPlayer player) {
+        return ACTIVE.isBound() && ACTIVE.get().player == player;
     }
 
     static void captureDrop(EntityJoinLevelEvent event) {

@@ -659,14 +659,14 @@
      }
 
      fn dispatch_mod(mut self, con: mut Connection, event: String, text: String) -> ModResult? {
-+        return self.dispatch_mod_with_block(mut con, event, text, none)
++        return self.dispatch_mod_action(mut con, event, text, none, none)
 +    }
 +
-+    fn dispatch_mod_with_block(mut self, con: mut Connection, event: String, text: String, block: BlockInteraction?) -> ModResult? {
++    fn dispatch_mod_action(mut self, con: mut Connection, event: String, text: String, block: BlockInteraction?, payload: ServerboundCustomPayload?) -> ModResult? {
          let socket = variable("CALXFORGE_SOCKET") else return none
          let p = con.profile.copy() else return none
          var w = Writer.new()
-@@ -38302,6 +38359,11 @@
+@@ -38302,13 +38359,51 @@
              w.bool(item != none)
              if let stack = item { w.nbt(stack) }
          }
@@ -675,13 +675,22 @@
 +            con.mod_setup.clear()
 +        }
 +        if let snapshot = block { snapshot.write(mut w) }
++        if let message = payload { message.write(mut w) }
          let items = self.packet_items.copy() else return none
          if w.problem() != none { return none }
-         let result = mod_event(socket, w.into_bytes(), items) else {
-@@ -38309,6 +38371,31 @@
+-        let result = mod_event(socket, w.into_bytes(), items) else {
++        let result = mod_event(socket, w.into_bytes(), items, event == "play_payload") else {
+             self.logs.push(Entry.error("NeoForge {event} failed for {player_name(con)}"))
              if event != "leave" { self.system_message(mut con, Component.literal("NeoForge event failed").colored("red")) }
              return none
          }
++        if result.terrain_unavailable {
++            let message = payload else return none
++            let channel = message.channel.to_string()
++            self.logs.push(Entry.warn("Rejected {channel} for {player_name(con)} without a native block snapshot"))
++            self.system_message(mut con, Component.literal("No block snapshot available for {channel}").colored("red"))
++            return none
++        }
 +        // A menu transfer changes the block and the player together. The
 +        // worker uses the frozen registry IDs already negotiated by this client.
 +        if result.saved != none {
@@ -710,7 +719,7 @@
          // Apply only fully decoded and saveable inventory changes.
          if con.player.status.xp_level != result.xp_level or con.player.status.xp_progress != result.xp_progress or con.player.status.xp_total != result.xp_total {
              con.player.status.xp_level = result.xp_level
-@@ -38322,7 +38409,14 @@
+@@ -38322,7 +38417,14 @@
              con.player.inventory.set_slot(id, con.player.selected, stack.copy())
          }
          if event != "leave" {
@@ -726,7 +735,7 @@
              for drop in result.drops { self.drop_unfit(mut con, drop) }
              for (group, ticks) in result.cooldowns { self.add_cooldown(mut con, group, ticks) }
              for (overlay, message) in result.messages {
-@@ -52067,6 +52161,10 @@
+@@ -52067,6 +52169,10 @@
      // menu's. A click vanilla throws on is logged and disconnects the player, `packet_failed`
      // (CAL-3028).
      fn container_click(mut self, con: mut Connection, c: ServerboundContainerClick) -> bool {
@@ -737,7 +746,7 @@
          var click = match self.click_of(c) {
              ClickRead.Unready => return true,
              ClickRead.Fault(f) => {
-@@ -52202,6 +52300,10 @@
+@@ -52202,6 +52308,10 @@
      // `doCloseContainer`, as `handleContainerClose` runs it whatever container the client names:
      // the container's menu they have open closed (CAL-144), else the inventory menu's `removed`.
      fn close_menu(mut self, con: mut Connection) {
@@ -748,7 +757,7 @@
          if con.player.container != none or con.player.live_menu != none {
              self.close_container(mut con)
          } else {
-@@ -52272,6 +52374,7 @@
+@@ -52272,6 +52382,7 @@
      // `closeContainer`, and the next container ID, from 1 to 100. False, and nothing done, until
      // the item registries are read.
      fn menu_opening(mut self, con: mut Connection) -> bool {
@@ -756,7 +765,7 @@
          if not self.items_ready() {
              return false
          }
-@@ -53511,7 +53614,7 @@
+@@ -53511,7 +53622,7 @@
          } else if p.update == 1 {
              if mode == "SAVE" {
                  let low = (x + i32(p.offset_x).max(-48).min(48), y + i32(p.offset_y).max(-48).min(48), z + i32(p.offset_z).max(-48).min(48))
@@ -765,7 +774,7 @@
              }
              let written = mode == "SAVE" and self.write_structure(d, f, x, y, z, name)
              let key = if written { "structure_block.save_success" } else { "structure_block.save_failure" }
-@@ -54983,6 +55086,10 @@
+@@ -54983,6 +55094,10 @@
      // `closeContainer`: the client told its menu's closed, `ClientboundContainerClosePacket`,
      // then `doCloseContainer` (CAL-144).
      fn close_and_tell(mut self, con: mut Connection) {
@@ -776,7 +785,7 @@
          let id = match con.player.container {
              some(open) => open.id,
              none => if let live = con.player.live_menu { live.window } else { 0 },
-@@ -57624,7 +57731,11 @@
+@@ -57624,7 +57739,11 @@
                  if con.player.container != none {
                      invalidate = true
                  }
@@ -789,7 +798,7 @@
                  if not self.container_valid(con) {
                      invalidate = true
                      self.close_and_tell(mut con)
-@@ -95583,6 +95694,16 @@
+@@ -95583,6 +95702,16 @@
          if not to_ask.is_empty() { self.ask_hidden_batch(d, to_ask) }
      }
 
@@ -806,7 +815,7 @@
      fn prepare_world_save(mut self, close_tickets: bool) {
          for d in self.all_levels() {
              self.flush_generated_entities(d, true)
-@@ -107345,6 +107466,67 @@
+@@ -107345,6 +107474,66 @@
          return outcome.cancelled
      }
 
@@ -840,8 +849,7 @@
 +            return
 +        }
 +        snapshot.click = click.copy()
-+        snapshot.payload = payload.copy()
-+        if self.dispatch_mod_with_block(mut con, event, "", some(snapshot)) == none {
++        if self.dispatch_mod_action(mut con, event, "", some(snapshot), payload) == none {
 +            self.abort_mod_menu(mut con)
 +        } else if con.mod_menu == none {
 +            self.send_inventory(mut con)
@@ -867,14 +875,14 @@
 +            state: shared.value.facts.codec.encode_full(state),
 +            entity: self.levels[d].block_entity_tag(x, y, z),
 +        }
-+        let result = self.dispatch_mod_with_block(mut con, "use_block", "", some(block)) else return true
++        let result = self.dispatch_mod_action(mut con, "use_block", "", some(block), none) else return true
 +        return result.menu != 0 or result.cancelled or result.move_to != none or con.player.dim != d or held_in(con, hand) != held
 +    }
 +
      // `handleUseItemOn` (CAL-139): the player using what one hand holds on the block they clicked.
      // The sequence number's acked as the connection next ticks, the most of those asked, one below
      // 0 throwing before anything's done, which disconnects them (CAL-3028); a hand past the last is
-@@ -107434,6 +107616,14 @@
+@@ -107434,6 +107623,14 @@
              // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
              var consumed = false
              if not self.demo_over(mut con) {
@@ -889,7 +897,7 @@
                  let answer = self.live_answers_use(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z))
                  if answer == 1 {
                      consumed = true
-@@ -110373,7 +110563,7 @@
+@@ -110373,7 +110570,7 @@
                  // The block entity's components by their whole IDs, as `collectComponents`
                  // gives them to `copy_name` and `copy_components`, and its saved data beside them
                  // (CAL-770).
@@ -898,7 +906,7 @@
                  let saved = self.levels[bd].saved_block_entity(x, y, z)
                  if let be = saved.copy() {
                      params.block_entity = some(collect_components(shared.value.items, be))
-@@ -113093,7 +113283,7 @@
+@@ -113093,7 +113290,7 @@
              return
          }
          let d = con.player.dim
@@ -907,7 +915,7 @@
          var tag: Tag? = none
          if let Tag.Compound(m) = self.levels[d].saved_block_entity(q.pos.x, q.pos.y, q.pos.z) ?? Tag.End {
              var bare = m.copy()
-@@ -113191,7 +113381,7 @@
+@@ -113191,7 +113388,7 @@
          // A block hidden from them is picked as their chunk's packet sent it (D2490).
          let hidden = self.hidden_from(con, d, x, y, z)
          let state = hidden ?? (self.block_at(d, f, x, y, z) ?? f.ids.air_state)
@@ -916,18 +924,22 @@
          var asked: List<Tag?>? = none
          if hidden == none and f.calls_back(state, BLOCK_PICK) {
              let data = p.include_data and con.player.abilities.instabuild
-@@ -117654,6 +117844,10 @@
+@@ -117654,6 +117851,14 @@
              // `calcite:expect/NAME` that a connection for NAME is opening, whose hello the next
              // tick waits for (CAL-1345).
              PlayIn.CustomPayload(c) => {
-+                if con.mod_menu != none and con.mod_channels.contains(c.channel.to_string()) {
-+                    self.mod_menu_action(mut con, "menu_payload", none, some(c.copy()))
++                if con.mod_level != none and con.mod_channels.contains(c.channel.to_string()) {
++                    if con.mod_menu != none {
++                        self.mod_menu_action(mut con, "menu_payload", none, some(c.copy()))
++                    } else if self.dispatch_mod_action(mut con, "play_payload", "", none, some(c.copy())) == none {
++                        self.send_inventory(mut con)
++                    }
 +                    return not con.closing
 +                }
                  if c.channel.namespace == "calcite" and c.channel.path == "local_chat_v1" and con.local_chat_owner != none {
                      return self.local_chat(mut con, c.payload)
                  }
-@@ -117875,6 +118069,9 @@
+@@ -117875,6 +118080,9 @@
                  return self.container_click(mut con, c)
              },
              PlayIn.ContainerClose(c) => {
@@ -937,7 +949,7 @@
                  if let open = con.player.container {
                      if open.virtual_slots != none and c.container_id != open.id { return true }
                  }
-@@ -127192,7 +127389,7 @@
+@@ -127192,7 +127400,7 @@
      // Why a play packet doesn't read, as its codec checks it before vanilla hands it to the
      // server thread: an action past its kind's last, a click's or a creative slot's items
      // (CAL-150), a bundle selection under -1, and a beacon effect that isn't in the registry.
@@ -946,7 +958,7 @@
          match p {
              PlayIn.PlayerAction(a) => {
                  if a.action < 0 or a.action >= ACTIONS {
-@@ -127210,6 +127407,10 @@
+@@ -127210,6 +127418,10 @@
                  }
              },
              PlayIn.ContainerClick(c) => {
@@ -957,7 +969,7 @@
                  if let ClickRead.Fault(f) = self.click_of(c) {
                      return some(f)
                  }
-@@ -130862,7 +131063,7 @@
+@@ -130862,7 +131074,7 @@
              },
              DataTarget.Block(at) => {
                  let (x, y, z, d) = try self.loaded_pos(source, at)
@@ -966,7 +978,7 @@
                      fail Failure.alone(Component.translatable("commands.data.block.invalid", []))
                  }
                  return Accessor.Block(d, x, y, z)
-@@ -130895,7 +131096,7 @@
+@@ -130895,7 +131107,7 @@
                  return Tag.Compound(JavaHashMap<String, Tag>())
              },
              Accessor.Block(d, x, y, z) => {
@@ -975,7 +987,7 @@
                  let saved = self.levels[d].saved_block_entity(x, y, z) ?? Tag.Compound(JavaHashMap<String, Tag>())
                  return block_data_order(saved)
              },
-@@ -135036,7 +135237,7 @@
+@@ -135036,7 +135248,7 @@
              }
          }
          let wanted = test.nbt else return true
@@ -984,7 +996,7 @@
          let saved = self.levels[d].saved_block_entity(x, y, z) else return false
          return compare_nbt(wanted, some(saved), true)
      }
-@@ -135063,8 +135264,8 @@
+@@ -135063,8 +135275,8 @@
          let shared = self.levels[d].shared_env() else fail Failure.alone(Component.literal(cmd_cant_test_blocks(self.active_cmd_locale)))
          let Env { facts: f, .. } = shared.value
          let (ox, oy, oz) = (tx - min_x, ty - min_y, tz - min_z)
@@ -995,7 +1007,7 @@
          var count = 0
          for z in min_z..max_z + 1 {
              for y in min_y..max_y + 1 {
-@@ -136546,7 +136747,7 @@
+@@ -136546,7 +136758,7 @@
              some(b) => f.default_state(b),
              none => air,
          }
@@ -1004,7 +1016,7 @@
          // Each block kept: where it goes, its state, its block entity's data, and what was there.
          var solid = List<(i32, i32, i32, u32, Tag?, u32)>()
          var with_entities = List<(i32, i32, i32, u32, Tag?, u32)>()
-@@ -138016,7 +138217,7 @@
+@@ -138016,7 +138228,7 @@
                      fail Failure.alone(Component.translatable("commands.drop.no_loot_table.block", [Component.translatable("block.{full[..colon]}.{full[colon + 1..]}", [])]))
                  }
                  named = some(table.copy())
@@ -1013,7 +1025,7 @@
                  let be = self.levels[ld].saved_block_entity(x, y, z)
                  // The source's entity its `THIS_ENTITY`, lent the level as loot reads it, with
                  // what the block's table asks of it (CAL-678).
-@@ -166529,6 +166730,7 @@
+@@ -166529,6 +166741,7 @@
      }
 
      fn take_out_with(mut self, con: mut Connection, goodbye: bool, journal_fresh: bool) -> bool {
@@ -1021,7 +1033,7 @@
          if con.mod_level != none {
              con.mod_level = none
              _ = self.dispatch_mod(mut con, "leave", "")
-@@ -176007,6 +176209,7 @@
+@@ -176007,6 +176220,7 @@
          if self.halted {
              return
          }
@@ -1029,7 +1041,7 @@
          self.end_diags()
          self.link.restart_asked(reason, false)
          self.restart.restarting = true
-@@ -183043,17 +183246,25 @@
+@@ -183043,17 +183257,25 @@
 
      // Has plugins' live instances bring their block entities from `low` to `high` of the level
      // `d` up to date before a command reads them.

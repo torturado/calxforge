@@ -30,6 +30,7 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -44,8 +45,10 @@ import net.minecraft.world.item.ItemCooldowns;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.EventPriority;
+import net.neoforged.neoforge.common.CommonHooks;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.common.util.FakePlayer;
+import net.neoforged.neoforge.event.OnDatapackSyncEvent;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.ServerChatEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
@@ -234,12 +237,22 @@ final class ModRuntime {
                 default -> null;
             } : null;
             if (NATIVE && event.equals("join")) player.menus.configure(in);
-            var action = block == null ? null : player.menus.readAction(event, in);
-            if (in.isReadable()) throw new IllegalArgumentException("Trailing player data");
             player.messages.clear();
             player.cooldowns.clear();
             if (NATIVE) player.menus.begin();
-            inventory.captureDrops(() -> handle(server, player, event, text, out, block, action));
+            Runnable dispatch = () -> {
+                var action = NATIVE ? player.menus.readAction(event, in) : null;
+                if (in.isReadable()) throw new IllegalArgumentException("Trailing player data");
+                inventory.runAction(() -> handle(server, player, event, text, out, block, action));
+            };
+            if (NATIVE && event.equals("play_payload")) {
+                if (!BlockInteraction.withoutTerrain(dispatch)) {
+                    // A distinct reply instead of a partial player or packet delta.
+                    return new byte[] {2};
+                }
+            } else {
+                dispatch.run();
+            }
             out.writeVarInt(player.messages.size());
             for (var message : player.messages) {
                 out.writeBoolean(message.overlay());
@@ -293,13 +306,25 @@ final class ModRuntime {
         List<String> roots = List.of();
         switch (event) {
             case "join", "commands" -> {
-                if (event.equals("join")) NeoForge.EVENT_BUS.post(new PlayerEvent.PlayerLoggedInEvent(player));
+                if (event.equals("join")) {
+                    if (NATIVE) {
+                        var sync = NeoForge.EVENT_BUS.post(new OnDatapackSyncEvent(server.getPlayerList(), player));
+                        CommonHooks.sendRecipes(player, sync.getRecipeTypesToSend(), server.getRecipeManager().recipeMap());
+                    }
+                    NeoForge.EVENT_BUS.post(new PlayerEvent.PlayerLoggedInEvent(player));
+                }
                 var source = player.createCommandSourceStack();
                 roots = commands.getRoot().getChildren().stream()
                         .filter(node -> !vanilla.contains(node.getName()) && node.canUse(source))
                         .map(CommandNode::getName).sorted().toList();
             }
             case "use_main" -> player.use(InteractionHand.MAIN_HAND);
+            case "play_payload" -> {
+                if (!(action instanceof ServerboundCustomPayloadPacket payload)) {
+                    throw new IllegalArgumentException("Expected a native play payload");
+                }
+                player.menus.playPayload(payload);
+            }
             case "use_block", "menu_click", "menu_sync", "menu_close", "menu_payload" -> {
                 if (block == null) throw new IllegalArgumentException("Expected a native block snapshot");
                 cancelled = player.menus.interact(event, block, action);

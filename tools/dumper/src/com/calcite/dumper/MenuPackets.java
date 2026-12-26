@@ -14,7 +14,6 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
-import net.minecraft.network.protocol.game.ClientboundBundlePacket;
 import net.minecraft.network.protocol.game.ClientboundContainerClosePacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetDataPacket;
@@ -45,9 +44,8 @@ final class MenuPackets {
     }
 
     void capture(Packet<?> packet) {
-        if (pending.size() >= 512) throw new IllegalStateException("Too many menu packets");
+        if (pending.size() >= 512) throw new IllegalStateException("Too many play packets");
         switch (packet) {
-            case ClientboundBundlePacket bundle -> bundle.subPackets().forEach(this::capture);
             case ClientboundOpenScreenPacket open when previousId == 0 -> pending.add(open);
             case ClientboundContainerSetContentPacket content -> pending.add(content);
             case ClientboundContainerSetSlotPacket slot -> pending.add(slot);
@@ -62,6 +60,16 @@ final class MenuPackets {
 
     private boolean matches(Packet<?> packet, AbstractContainerMenu menu) {
         int id = menu.containerId;
+        if (packet instanceof ClientboundCustomPayloadPacket custom) {
+            return switch (custom.payload()) {
+                case AdvancedOpenScreenPayload open ->
+                        id > 0 && previousId == 0 && open.windowId() == id && open.menuType() == menu.getType();
+                case AdvancedContainerSetDataPayload data -> id > 0 && data.containerId() == id;
+                default -> NetworkRegistry.isModdedPayload(custom.payload())
+                        && NetworkRegistry.getCodec(custom.payload().type().id(),
+                                ConnectionProtocol.PLAY, PacketFlow.CLIENTBOUND) != null;
+            };
+        }
         if (id == 0) return packet instanceof ClientboundContainerClosePacket;
         return switch (packet) {
             case ClientboundOpenScreenPacket open -> open.getContainerId() == id && open.getType() == menu.getType();
@@ -71,14 +79,6 @@ final class MenuPackets {
                     slot.getContainerId() == id && slot.getSlot() >= 0 && slot.getSlot() < menu.slots.size();
             case ClientboundContainerSetDataPacket data -> data.getContainerId() == id;
             case ClientboundSetCursorItemPacket cursor -> true;
-            case ClientboundCustomPayloadPacket custom -> switch (custom.payload()) {
-                case AdvancedOpenScreenPayload open ->
-                        previousId == 0 && open.windowId() == id && open.menuType() == menu.getType();
-                case AdvancedContainerSetDataPayload data -> data.containerId() == id;
-                default -> NetworkRegistry.isModdedPayload(custom.payload())
-                        && NetworkRegistry.getCodec(custom.payload().type().id(),
-                                ConnectionProtocol.PLAY, PacketFlow.CLIENTBOUND) != null;
-            };
             default -> false;
         };
     }

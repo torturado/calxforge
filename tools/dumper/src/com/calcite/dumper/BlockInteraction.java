@@ -2,6 +2,7 @@ package com.calcite.dumper;
 
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -63,6 +64,26 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
     }
 
     static final ScopedValue<Map<Level, View>> ACTIVE = ScopedValue.newInstance();
+    private static final ScopedValue<AtomicBoolean> WITHOUT_TERRAIN = ScopedValue.newInstance();
+
+    // A standalone payload has no authoritative block position. Reject the
+    // entire result even if the mod catches the exception inside its handler.
+    static boolean withoutTerrain(Runnable action) {
+        var attempted = new AtomicBoolean();
+        try {
+            ScopedValue.where(WITHOUT_TERRAIN, attempted).run(action);
+        } catch (RuntimeException e) {
+            if (!attempted.get()) throw e;
+        }
+        return !attempted.get();
+    }
+
+    public static void checkTerrainAccess() {
+        if (WITHOUT_TERRAIN.isBound()) {
+            WITHOUT_TERRAIN.get().set(true);
+            throw new UnsupportedOperationException("Play payload requires native terrain");
+        }
+    }
 
     static BlockInteraction read(FriendlyByteBuf in) {
         var hand = in.readEnum(InteractionHand.class);
@@ -75,6 +96,12 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
     }
 
     public static View view(Level level) {
+        checkTerrainAccess();
+        return activeView(level);
+    }
+
+    // The level clock is supplied by Calcite even when there is no block view.
+    public static View activeView(Level level) {
         if (!ACTIVE.isBound()) return null;
         var view = ACTIVE.get().get(level);
         if (view == null) throw new UnsupportedOperationException("Outside native dimension");
@@ -82,6 +109,7 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
     }
 
     public static void rejectWrite() {
+        checkTerrainAccess();
         if (ACTIVE.isBound()) throw new UnsupportedOperationException("Native block snapshot is read-only");
     }
 

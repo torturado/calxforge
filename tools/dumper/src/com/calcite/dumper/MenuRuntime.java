@@ -12,6 +12,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
+import net.minecraft.network.protocol.game.ClientboundBundlePacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerPlayer;
@@ -28,7 +29,7 @@ import net.neoforged.neoforge.network.registration.ChannelAttributes;
 import net.neoforged.neoforge.network.registration.NetworkPayloadSetup;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
 
-/** One native player's menu. Only the current synchronous callback may emit packets. */
+/** Negotiated play traffic and menus for one native player. */
 public final class MenuRuntime extends ServerGamePacketListenerImpl {
     private static final ScopedValue<MenuRuntime> ACTIVE = ScopedValue.newInstance();
     private final MenuPackets packets;
@@ -82,22 +83,37 @@ public final class MenuRuntime extends ServerGamePacketListenerImpl {
     }
 
     @Override public void send(Packet<?> packet, ChannelFutureListener listener) {
-        if (!ACTIVE.isBound() || ACTIVE.get() != this) return;
-        if (packet instanceof ClientboundCustomPayloadPacket custom && !hasChannel(custom.payload().type().id())) return;
+        if (!RuntimeInventory.handling(player)) return;
+        if (packet instanceof ClientboundBundlePacket bundle) {
+            for (var child : bundle.subPackets()) send(child, null);
+            return;
+        }
+        if (packet instanceof ClientboundCustomPayloadPacket custom) {
+            if (!hasChannel(custom.payload().type().id())) return;
+        } else if (!ACTIVE.isBound() || ACTIVE.get() != this) {
+            return;
+        }
         packets.capture(packet);
     }
 
     Packet<?> readAction(String event, FriendlyByteBuf in) {
-        if (!event.equals("menu_click") && !event.equals("menu_payload")) return null;
+        if (!event.equals("menu_click") && !event.equals("menu_payload") && !event.equals("play_payload")) return null;
         var buffer = new RegistryFriendlyByteBuf(in, player.registryAccess(), ConnectionType.NEOFORGE);
         if (event.equals("menu_click")) return ServerboundContainerClickPacket.STREAM_CODEC.decode(buffer);
         var channel = in.readIdentifier();
-        if (!hasChannel(channel)) throw new IllegalArgumentException("Unnegotiated menu payload " + channel);
+        if (!hasChannel(channel)) throw new IllegalArgumentException("Unnegotiated play payload " + channel);
         var codec = NetworkRegistry.getCodec(channel, ConnectionProtocol.PLAY, PacketFlow.SERVERBOUND);
         if (codec == null) throw new IllegalArgumentException("No serverbound codec for " + channel);
         var payload = codec.decode(buffer);
-        if (!channel.equals(payload.type().id())) throw new IllegalArgumentException("Mismatched menu payload");
+        if (!channel.equals(payload.type().id())) throw new IllegalArgumentException("Mismatched play payload");
         return new ServerboundCustomPayloadPacket(payload);
+    }
+
+    void playPayload(ServerboundCustomPayloadPacket payload) {
+        if (target != null || player.containerMenu != player.inventoryMenu) {
+            throw new IllegalStateException("Open menu requires a current block snapshot");
+        }
+        NetworkRegistry.handleModdedPayload(this, payload);
     }
 
     void begin() {

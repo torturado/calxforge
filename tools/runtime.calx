@@ -5,7 +5,6 @@ import chat.component.{Component}
 import command.dispatcher.{Node, Tree}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag}
 import plugin.host.{PLAYER_SLOTS}
-import protocol.common.{ServerboundCustomPayload}
 import protocol.play.{ServerboundContainerClick, ServerboundUseItemOn}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
@@ -27,7 +26,6 @@ pub struct BlockInteraction {
     pub state: Tag
     pub entity: Tag?
     pub click: ServerboundContainerClick? = none
-    pub payload: ServerboundCustomPayload? = none
 }
 
 impl BlockInteraction {
@@ -45,11 +43,11 @@ impl BlockInteraction {
         w.nbt(self.state)
         if let entity = self.entity { w.nbt(entity) } else { w.u8(0) }
         if let click = self.click { click.write(mut w) }
-        if let payload = self.payload { payload.write(mut w) }
     }
 }
 
 pub struct ModResult {
+    pub terrain_unavailable: bool = false
     pub cancelled: bool = false
     pub replacement: Component? = none
     pub commands: List<String> = []
@@ -204,8 +202,12 @@ pub fn worker_call(socket: String, data: List<u8>, timeout_ms: u64 = 2500) -> Li
     return result
 }
 
-pub fn mod_event(socket: String, data: List<u8>, items: ItemCodecs) -> ModResult? {
+pub fn mod_event(socket: String, data: List<u8>, items: ItemCodecs, standalone_payload: bool = false) -> ModResult? {
     let bytes = worker_call(socket, data) else return none
+    // A standalone handler that needs a world view returns no player delta.
+    if standalone_payload and bytes.len() == 1 and bytes[0] == 2 {
+        return some(ModResult { terrain_unavailable: true })
+    }
     let ok(decoded) = decode(bytes, items) else return none
     return some(decoded)
 }
