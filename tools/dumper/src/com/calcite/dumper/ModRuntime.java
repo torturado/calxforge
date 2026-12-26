@@ -190,16 +190,25 @@ final class ModRuntime {
                 var world = server.getLevel(dimension);
                 long time = in.readLong();
                 boolean before = in.readBoolean();
+                boolean serverBoundary = in.readBoolean();
                 if (world == null || in.isReadable()) throw new IllegalArgumentException("Invalid level tick");
                 server.getWorldData().overworldData().setGameTime(time);
                 // Calcite owns the tick budget. Mods may run their handlers, but there is
                 // no spare Java simulation time for background level work.
-                if (before) EventHooks.fireLevelTickPre(world, () -> false);
-                else EventHooks.fireLevelTickPost(world, () -> false);
+                if (before && serverBoundary) {
+                    MachineRuntime.withServer(server, time, () -> EventHooks.fireServerTickPre(() -> false, server));
+                }
+                MachineRuntime.withLevel(world, time, () -> {
+                    if (before) EventHooks.fireLevelTickPre(world, () -> false);
+                    else EventHooks.fireLevelTickPost(world, () -> false);
+                });
+                if (!before && serverBoundary) {
+                    MachineRuntime.withServer(server, time, () -> EventHooks.fireServerTickPost(() -> false, server));
+                }
                 return new byte[] {1};
             }
-            if (NATIVE && event.equals("machine")) {
-                MachineRuntime.tick(server, in, out);
+            if (NATIVE && event.equals("machines")) {
+                MachineRuntime.tickBatch(server, in, out);
                 return ByteBufUtil.getBytes(out);
             }
             if (NATIVE && event.equals("machine_unload")) {

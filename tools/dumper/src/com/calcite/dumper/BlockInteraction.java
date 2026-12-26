@@ -1,5 +1,7 @@
 package com.calcite.dumper;
 
+import java.util.Map;
+import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -11,7 +13,9 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
@@ -20,14 +24,41 @@ import net.neoforged.neoforge.common.CommonHooks;
 
 /** The NeoForge hooks preceding native block use. The worker never installs a block in a chunk. */
 public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockState state, CompoundTag tag) {
-    public record View(Level level, BlockPos pos, BlockState initialState, BlockEntity entity,
-                       long gameTime, int power, boolean ticking) {
+    public record Snapshot(BlockState initialState, BlockEntity entity, int power) {
+        private static final Snapshot AIR = new Snapshot(Blocks.AIR.defaultBlockState(), null, 0);
+
         public BlockState state() {
             return entity == null ? initialState : entity.getBlockState();
         }
     }
 
-    static final ScopedValue<View> ACTIVE = ScopedValue.newInstance();
+    public record View(Map<BlockPos, Snapshot> blocks, Set<Long> chunks, Map<Long, Integer> heights, long gameTime,
+                       boolean ticking, boolean single) {
+        static View single(BlockPos pos, Snapshot block, long time) {
+            return new View(Map.of(pos, block), Set.of(ChunkPos.pack(pos)), Map.of(), time, false, true);
+        }
+
+        View at(long time, boolean ticking) {
+            return new View(blocks, chunks, heights, time, ticking, single);
+        }
+
+        public Snapshot block(BlockPos pos) {
+            var block = blocks.get(pos);
+            if (block != null) return block;
+            if (single) throw new UnsupportedOperationException("Block outside native snapshot at " + pos);
+            return Snapshot.AIR;
+        }
+
+        public boolean hasChunk(int x, int z) {
+            return chunks.contains(ChunkPos.pack(x, z));
+        }
+
+        public Integer height(int x, int z) {
+            return heights.get(ChunkPos.pack(x, z));
+        }
+    }
+
+    static final ScopedValue<Map<Level, View>> ACTIVE = ScopedValue.newInstance();
 
     static BlockInteraction read(FriendlyByteBuf in) {
         var hand = in.readEnum(InteractionHand.class);
@@ -41,16 +72,8 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
 
     public static View view(Level level) {
         if (!ACTIVE.isBound()) return null;
-        var view = ACTIVE.get();
-        if (view.level() != level) throw new UnsupportedOperationException("Outside native dimension");
-        return view;
-    }
-
-    public static View view(Level level, BlockPos pos) {
-        var view = view(level);
-        if (view != null && !view.pos().equals(pos)) {
-            throw new UnsupportedOperationException("Block outside native snapshot at " + pos);
-        }
+        var view = ACTIVE.get().get(level);
+        if (view == null) throw new UnsupportedOperationException("Outside native dimension");
         return view;
     }
 
@@ -71,8 +94,8 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
         if (entity == null && (tag != null || state.hasBlockEntity())) {
             throw new IllegalArgumentException("Missing or unreadable block entity at " + pos);
         }
-        var view = new View(level, pos, state, entity, level.getGameTime(), 0, false);
-        return ScopedValue.where(ACTIVE, view).call(() -> {
+        var view = View.single(pos, new Snapshot(state, entity, 0), level.getGameTime());
+        return ScopedValue.where(ACTIVE, Map.of(level, view)).call(() -> {
             if (entity == null) return dispatch(player);
             if (!entity.isValidBlockState(state)) throw new IllegalArgumentException("Wrong block entity at " + pos);
             entity.setLevel(level);

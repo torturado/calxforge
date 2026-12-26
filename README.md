@@ -34,19 +34,21 @@ The build starts a temporary NeoForge server to export registries, tags, recipes
 
 - Calcite owns the game clock, terrain, chunk loading and storage, entity simulation, physics, redstone, network connections and player state. It serves the NeoForge handshake, including frozen registry IDs, synced tags and extended recipe book settings.
 - The [Java adapter](tools/dumper/src/com/calcite/dumper/WorkerServerMixin.java) initializes NeoForge and the dimension contexts required by mods. It skips dedicated server listeners, spawn preparation and the game loop, rejects chunk tickets and waits for callbacks. At shutdown it reports the tick and loaded chunk counts. Back up `world/` and `neoforge/` together. Mods can store data in `neoforge/worker-data/`.
-- The [event bridge](runtime.patch) runs original login, logout, command, chat and item handlers. Calcite sends a player snapshot and applies validated results. [Block interactions](native.patch) involving modded items or blocks also run NeoForge's right-click and first-use hooks on a read-only snapshot of the targeted block and its block entity. A partial veto stops the entire click.
-
-- Calcite schedules level events and [mod block entity tickers](tools/machines.calx). The worker calls the original ticker with native game time, block state, saved data and redstone power. A connected hopper can offer an item through the block's sided item capability. Calcite validates the reply and saves the machine and its client update with the chunk.
+- The [event bridge](runtime.patch) runs original login, logout, command, chat and item handlers. Calcite sends a player snapshot and applies validated results. [Block interactions](native.patch) involving modded items or blocks also run NeoForge's right-click and first-use hooks. A partial veto stops the entire click.
+- Calcite schedules server and level events and batches [mod block entity tickers](tools/machines.calx) by dimension. The worker exposes the scheduled machines to one another, including sided capabilities, adjacent states, vertical clearance and redstone power. A native hopper can offer one item or pull one from the machine above into an empty slot. Calcite validates the reply and saves machine and client data with the chunk.
+- Each acknowledged snapshot has a revision. Calcite sends a reference while the state, saved tag and client data match. A change or unload invalidates that reference. If the worker has lost the revision, it requests a full frame before invoking any tickers.
 - [Menus](tools/dumper/src/com/calcite/dumper/MenuRuntime.java) use the mod's original handlers and packet codecs. Calcite supplies player, block and inventory state, checks the target and forwards negotiated play payloads while the menu is open.
 - The build exports entity type properties and reads registered feature placements after biome modifiers. Calcite generates compatible placements in vanilla biomes. Check the build's `[worldgen]` messages for unsupported codecs.
 
-**Coverage limits.** A block callback sees its target. Adjacent block queries, general world writes, custom mob AI and arbitrary spawning need further support. The adapter handles a subset of component and recipe codecs and menu-related play payloads. Custom biomes and anonymous features are outside the exporter. JVM mixins affect Java code only.
+**Coverage limits.** A block interaction outside a machine region sees its target only. The region projects scheduled mod block entities, their six neighbors and the eight blocks above each machine. Missing positions in that view read as air. Vanilla inventories remain native. General world writes, direct access to adjacent vanilla inventories, custom mob AI and arbitrary spawning need further support. The adapter handles a subset of component and recipe codecs and menu-related play payloads. Custom biomes and anonymous features are outside the exporter. JVM mixins affect Java code only.
 
 ### Native verification
 
 We tested the extended Uton pack below over offline loopback with an unmodified graphical Minecraft Java 26.4.1 client running NeoForge and 25 client JARs. The server used 16 original pack JARs plus the adapter. A hopper supplied 20 iron ores to an enrichment chamber. The player took 40 iron dust through the original menu. After restart the inventory, seven XP and 80,000 energy remained. The menu's redstone control switched to high via a custom payload. The machine waited 500 ticks for power, then processed two more ores into four dust. The worker reported zero server ticks and zero loaded chunks at shutdown.
 
 The client also rendered a summoned baby creeper from Mekanism Additions. The exporter read 11 custom entity types from the pack. Calcite accepted summons for the ten summonable types and rejected the remaining type.
+
+In a normal world we placed a wind generator at (4, 240, 4), a universal cable at (5, 240, 4) and an enrichment chamber with one iron ore at (6, 240, 4). A hopper beneath the chamber fed a chest. All three machines started empty of energy. After 400 ticks, both Calcite and stock NeoForge had two iron dust in the chest, an empty hopper and 3, 0 and 197 FE in the generator, cable and chamber respectively. We removed the force-load ticket, saved, restarted Calcite and checked the same values before resuming the game clock. Another 100 ticks took the chamber to 497 FE. Removing the cable stopped the transfer for the next 100 ticks.
 
 With [Skniro's Nether and End Ores](https://modrinth.com/mod/skniros-nether-end-ores/version/bdvnPSJi) added, a normal world with seed `12345` generated 2,520 mod blocks in the Nether and 756 in the End. Counts use the saved block palettes and indices of the 16 full chunks from (0, 0) through (3, 3) in each dimension.
 
@@ -90,7 +92,7 @@ CALXFORGE_GC=default taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py --dist /
   --expect-machine 'mekanism:enrichment_chamber[active=false]{energy_container:{stored:76000L},items:[{container:1b,stored:{type:{id:"mekanism:dust_iron"},amount:48L}}]}' > control.json
 ```
 
-### Native measurements
+### Flat-world measurements at `ae13c3d`
 
 These are median results per sprint on Linux x86-64, a Core i5-13500 and JDK 25.0.5.1. The 32 loopback protocol clients ran in eight groups. We ran the extended 2,000-tick command three times for six pairs of fresh processes, alternating order within each invocation. The base and longer control commands ran once each for two pairs each. Each pair contributed three measured sprints per server.
 
@@ -106,6 +108,45 @@ These are median results per sprint on Linux x86-64, a Core i5-13500 and JDK 25.
 Across the 18 extended Serial GC sprints per server, Calcite reduced median CPU time by 22.7%, PSS by 30.5% and MSPT by 29.7%. All six pairs showed reductions on all three measures. Every six-second sample advanced 121 ticks. Every extended sample consumed 605 energy. The median of the six live P95 readings was 9.8 ms on NeoForge and 8.7 ms on Calcite. One pair had a higher native P95 and one tied.
 
 The longer control reduced median PSS by 5.3% with one pair using more memory on Calcite. An earlier run during compilation reached 104 ms native P95. The control repeated its collector and workload after compilation with live progress checks and recorded 6.4 and 7.7 ms native P95. The cause of the earlier spike remains undetermined. These measurements cover the flat-world workload above on a shared host.
+
+### Connected machines in a normal world
+
+Use the extended pack and the same CPU list. Save this workload as `stress.json`. Each chain starts with five ores and no energy. The wind generator, universal cable and enrichment chamber use the original mod tickers. A standard hopper extracts the output into a chest.
+
+```json
+{
+  "chains": 12,
+  "setup": [
+    "setblock ~ ~ ~ mekanismgenerators:wind_generator[facing=east]",
+    "setblock ~1 ~ ~ mekanism:basic_universal_cable",
+    "setblock ~2 ~ ~ mekanism:enrichment_chamber[facing=north]{component_config:{energy:{config:[I;1,1,1,1,1,1]},items:{eject:0b,config:[I;4,4,4,4,4,4]}},items:[{container:0b,stored:{type:{id:\"minecraft:iron_ore\"},amount:5L}}]}",
+    "setblock ~2 ~-1 ~ minecraft:hopper[facing=down]",
+    "setblock ~2 ~-2 ~ minecraft:chest"
+  ],
+  "output": "~2 ~-2 ~",
+  "expect": "minecraft:chest{Items:[{Slot:0b,id:\"mekanism:dust_iron\",count:10}]}",
+  "meter": {
+    "position": "~2 ~ ~",
+    "path": "progress",
+    "per_tick": 0.6
+  }
+}
+```
+
+```sh
+CALXFORGE_GC=default taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py \
+  --dist /path/to/extended/dist --neoforge /path/to/extended/server \
+  --players 32 --groups 1 --ticks 1800 --runs 2 --sprints 2 --factory stress.json > factory-default.json
+CALXFORGE_GC=serial taskset -c 0,2,4,6,8,10 python3 tools/benchmark.py \
+  --dist /path/to/extended/dist --neoforge /path/to/extended/server \
+  --players 32 --groups 1 --ticks 1800 --runs 2 --sprints 2 --factory stress.json > factory-serial.json
+```
+
+All players join one group in a new normal world with seed 12345. Each sprint starts from empty chests and requires 120 iron dust across 12 chains. The runner requests a different 4×4 area outside player view, checks that all 16 target chunks start unloaded and waits for them to load. Neighboring chunks generated by the engines can differ. The timer includes the final wait for the requested chunks. MSPT uses the server's own sprint report. Game time includes one transition tick when leaving the frozen state.
+
+The native `tick query` counters cover machine batches. `machine_elapsed_ns` spans the socket call. `machine_java_ns` measures Java batch handling, including `machine_codecs_ns` for frame reads and writes. Their difference from socket elapsed time includes scheduling and dispatch. `machine_native_ns` covers native frame encoding and decoding. `machine_nbt_bytes` counts both directions, including neighbor block states. Divide each counter by `machine_callbacks` for per-machine tick costs. World generation, player events and separate level events contribute to total CPU and wall time outside these counters.
+
+After two seconds at normal speed the runner reads every chamber's progress at both ends of a six-second window. Each chamber should advance 0.6 units per tick, with one unit of rounding and two ticks of timing tolerance. The runner verifies the contents of all chests again after a final sprint outside this interval.
 
 ### Integrated launch
 

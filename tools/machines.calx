@@ -5,6 +5,9 @@ module server.machines
 import nbt.tag.{Accounter, Tag}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.runtime.{read_block_data, worker_call}
+import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
+import std.time.{Instant}
+import world.menu.{count_of}
 import world.pos.{BlockPos}
 import worldgen.facts.{Facts}
 
@@ -16,10 +19,63 @@ pub struct MachineOffer {
     pub rest: Tag?
 }
 
-pub struct MachineResult {
-    pub accepted: bool
+pub struct MachineSnapshot {
+    pub revision: i64
+    pub state: u32
     pub saved: JavaHashMap<String, Tag>
-    pub client: JavaHashMap<String, Tag>
+    pub client: Tag?
+}
+
+pub struct MachineFrame {
+    pub revision: i64
+    pub pos: BlockPos
+    pub state: u32
+    pub saved: JavaHashMap<String, Tag>
+    pub previous: Tag?
+    pub power: i32
+    pub offer: MachineOffer?
+    pub output: (BlockPos, usize)?
+    pub height: i32
+}
+
+pub struct MachineStats {
+    pub ticks: u64 = 0
+    pub callbacks: u64 = 0
+    pub calls: u64 = 0
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    pub elapsed: u64 = 0
+    pub java: u64 = 0
+    pub codecs: u64 = 0
+    pub native_ns: u64 = 0
+    pub nbt: u64 = 0
+}
+
+impl MachineStats {
+    pub fn add(mut self, other: MachineStats) {
+        self.ticks += other.ticks
+        self.callbacks += other.callbacks
+        self.calls += other.calls
+        self.sent += other.sent
+        self.received += other.received
+        self.elapsed += other.elapsed
+        self.java += other.java
+        self.codecs += other.codecs
+        self.native_ns += other.native_ns
+        self.nbt += other.nbt
+    }
+
+    pub fn summary(self) -> String {
+        return "CalxForge machines ticks={self.ticks} callbacks={self.callbacks} calls={self.calls} sent={self.sent} received={self.received} elapsed_ns={self.elapsed} java_ns={self.java} codecs_ns={self.codecs} native_ns={self.native_ns} nbt={self.nbt}"
+    }
+}
+
+pub struct MachineResult {
+    pub revision: i64
+    pub extracted: Tag?
+    pub accepted: bool
+    pub saved: JavaHashMap<String, Tag>?
+    pub client: JavaHashMap<String, Tag>?
     pub state: u32
 }
 
@@ -29,12 +85,13 @@ fn write_pos(w: mut Writer, pos: BlockPos) {
     w.i32(pos.z)
 }
 
-pub fn level_tick(socket: String, dimension: String, time: i64, before: bool) -> bool {
+pub fn level_tick(socket: String, dimension: String, time: i64, before: bool, boundary: bool) -> bool {
     var w = Writer.new()
     w.string("level_tick", 16)
     w.string(dimension, 32767)
     w.i64(time)
     w.bool(before)
+    w.bool(boundary)
     if w.problem() != none { return false }
     let bytes = worker_call(socket, w.into_bytes()) else return false
     return bytes.len() == 1 and bytes[0] == 1
@@ -50,16 +107,26 @@ pub fn unload_machine(socket: String, dimension: String, pos: BlockPos) -> bool 
     return bytes.len() == 1 and bytes[0] == 1
 }
 
-fn decode(data: own List<u8>, f: Facts, state: u32, before: JavaHashMap<String, Tag>) -> MachineResult ! DecodeError {
-    var r = Reader.new(data)
+fn read_result(r: mut Reader, f: Facts, items: ItemCodecs, frame: MachineFrame, revision: i64, full: bool) -> MachineResult ! DecodeError {
+    let state = frame.state
     let accepted = try r.u8()
-    let (saved, update) = try read_block_data(mut r)
-    for key in ["id", "x", "y", "z"] {
-        if not before.contains(key) or not saved.contains(key) or saved[key] != before[key] {
-            fail DecodeError { message: "Machine identity changed" }
-        }
+    if accepted > 1 or (accepted == 1 and frame.offer == none) {
+        fail DecodeError { message: "Invalid machine input" }
     }
-    let client = update ?? JavaHashMap<String, Tag>()
+    var saved: JavaHashMap<String, Tag>? = none
+    var client: JavaHashMap<String, Tag>? = none
+    if try r.bool() {
+        let (fields, update) = try read_block_data(mut r)
+        for key in ["id", "x", "y", "z"] {
+            if not frame.saved.contains(key) or not fields.contains(key) or fields[key] != frame.saved[key] {
+                fail DecodeError { message: "Machine identity changed" }
+            }
+        }
+        saved = some(fields)
+        client = some(update ?? JavaHashMap<String, Tag>())
+    } else if full or frame.revision == 0 {
+        fail DecodeError { message: "Missing machine snapshot" }
+    }
     let changed = try r.nbt(Accounter.with_quota(2097152))
     var next = state
     if changed != Tag.End {
@@ -69,30 +136,90 @@ fn decode(data: own List<u8>, f: Facts, state: u32, before: JavaHashMap<String, 
         }
         next = value
     }
-    if r.left() != 0 or accepted > 1 { fail DecodeError { message: "Invalid machine response" } }
-    return MachineResult { accepted: accepted == 1, saved: saved, client: client, state: next }
+    var extracted: Tag? = none
+    let raw = try r.nbt(Accounter.with_quota(2097152))
+    if raw != Tag.End {
+        let stack = items.stack(raw, false) else fail DecodeError { message: "Invalid machine output" }
+        if frame.output == none or count_of(some(stack.copy())) != 1 or not items.fits_in_save(stack, CONTAINER_STACK_DEPTH) {
+            fail DecodeError { message: "Invalid machine extraction" }
+        }
+        extracted = some(stack)
+    }
+    return MachineResult { revision: revision, accepted: accepted == 1, saved: saved, client: client, state: next, extracted: extracted }
 }
 
-/// Only a transport failure pauses other calls for this tick. Invalid replies are local
-/// to the machine that produced them.
-pub fn machine_tick(socket: String, dimension: String, time: i64, pos: BlockPos, f: Facts, state: u32,
-                    saved: JavaHashMap<String, Tag>, power: i32, offer: MachineOffer?, timeout: u64) -> MachineResult? ! DecodeError {
+pub fn machine_batch(socket: String, dimension: String, time: i64, f: Facts, items: ItemCodecs,
+                     frames: List<MachineFrame>, neighbors: List<(BlockPos, u32)>,
+                     boundary: bool, stats: mut MachineStats, full: bool = false) -> List<MachineResult>? ! DecodeError {
+    let start = unsafe { Instant.now() }
     var w = Writer.new()
-    w.string("machine", 16)
+    w.string("machines", 16)
     w.string(dimension, 32767)
     w.i64(time)
-    write_pos(mut w, pos)
-    w.nbt(f.codec.encode_full(state))
-    w.nbt(Tag.Compound(saved.copy()))
-    w.u8(u8.wrap(power))
-    w.bool(offer != none)
-    if let input = offer {
-        w.varint(input.face)
-        w.nbt(input.one)
+    w.bool(boundary)
+    w.varint(i32.wrap(frames.len()))
+    var nbt: usize = 0
+    var timeout: u64 = 250
+    for frame in frames {
+        if frame.previous == none { timeout = 2000 }
+        write_pos(mut w, frame.pos)
+        let revision: i64 = if full { 0 } else { frame.revision }
+        w.i64(revision)
+        if revision == 0 {
+            let at = w.len()
+            w.nbt(f.codec.encode_full(frame.state))
+            w.nbt(Tag.Compound(frame.saved.copy()))
+            nbt += w.len() - at
+        }
+        w.u8(u8.wrap(frame.power))
+        w.bool(frame.offer != none)
+        if let input = frame.offer {
+            w.varint(input.face)
+            let offset = w.len()
+            w.nbt(input.one)
+            nbt += w.len() - offset
+        }
+        w.bool(frame.output != none)
+        w.i32(frame.height)
     }
-    if w.problem() != none or w.len() > 2097152 { fail DecodeError { message: "Invalid machine frame" } }
-    let bytes = worker_call(socket, w.into_bytes(), timeout) else return none
-    let result = try decode(bytes, f, state, saved)
-    if result.accepted and offer == none { fail DecodeError { message: "Machine accepted an absent item" } }
-    return some(result)
+    w.varint(i32.wrap(neighbors.len()))
+    for (pos, state) in neighbors {
+        write_pos(mut w, pos)
+        let at = w.len()
+        w.nbt(f.codec.encode_full(state))
+        nbt += w.len() - at
+    }
+    if w.problem() != none or w.len() > 2097152 { fail DecodeError { message: "Invalid machine batch" } }
+    stats.calls += 1
+    stats.sent += u64(w.len() + 4)
+    let request = w.into_bytes()
+    let sent = unsafe { Instant.now() }
+    let response = worker_call(socket, request, timeout)
+    let received = unsafe { Instant.now() }
+    stats.elapsed += received.nanos_since(sent)
+    let bytes = response else return none
+    stats.received += u64(bytes.len())
+    var r = Reader.new(bytes)
+    let size = try r.varint()
+    if size == -1 and not full and r.left() == 0 {
+        return try machine_batch(socket, dimension, time, f, items, frames, neighbors, boundary, mut stats, true)
+    }
+    let revision = try r.i64()
+    if revision <= 0 or size != i32.wrap(frames.len()) { fail DecodeError { message: "Wrong machine count" } }
+    var results = List<MachineResult>()
+    for frame in frames {
+        let at = r.left()
+        results.push(try read_result(mut r, f, items, frame, revision, full))
+        // Exclude the acceptance and snapshot flags from the NBT byte count.
+        nbt += at - r.left() - 2
+    }
+    let java = try r.i64()
+    let codecs = try r.i64()
+    if r.left() != 0 or codecs < 0 or java < codecs { fail DecodeError { message: "Invalid machine trailer" } }
+    stats.java += u64.wrap(java)
+    stats.codecs += u64.wrap(codecs)
+    stats.nbt += u64(nbt)
+    stats.native_ns += sent.nanos_since(start) + unsafe { Instant.now() }.nanos_since(received)
+    stats.callbacks += u64(results.len())
+    return some(results)
 }

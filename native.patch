@@ -117,20 +117,22 @@
  import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
  import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
  import plugin.registries.{Def as PluginDef, PluginRegistries}
-+import server.machines.{MachineOffer, level_tick, machine_tick, unload_machine}
++import server.machines.{MachineFrame, MachineOffer, MachineSnapshot, MachineStats, level_tick, machine_batch, unload_machine}
  import world.block_entity_ticks.{PLUGIN_TICKER}
  import world.block_entity_updates.{CLIENT_DATA, custom_update_tag}
  import world.level_queue.{LevelQueue, QueueEntry}
-@@ -3474,6 +3475,8 @@
+@@ -3474,6 +3475,10 @@
 
  pub struct Level {
      pub custom_block_entities: Shared<PluginRegistries>? = none
-+    machine_socket: String? = none
-+    machine_timeout_at: i64? = none
++    pub machine_socket: String? = none
++    machine_queue: List<(BlockPos, u32)> = List<(BlockPos, u32)>()
++    machine_snapshots: OpenHashMap<i64, MachineSnapshot> = OpenHashMap<i64, MachineSnapshot>()
++    pub machine_stats: MachineStats = MachineStats {}
      /// The signals plugins' live instances set for their blocks, until each or its chunk goes:
      /// weak and strong toward each side, 4 bits each from side 0, and what comparators read, -1
      /// for nothing.
-@@ -7113,6 +7116,9 @@
+@@ -7113,6 +7118,9 @@
      /// Makes the versions of the packets this level keeps its own among the world's levels, as
      /// it's the dimension at `dim` of them, whose whole ID is `key` (CAL-164).
      pub fn set_dimension(mut self, dim: usize, key: own String) {
@@ -140,11 +142,12 @@
          self.versions = u64(dim) << VERSION_SHIFT
          self.key = key
          // Its adventure predicates' numbers below 0, apart from each other level's and from the
-@@ -19560,6 +19566,14 @@
+@@ -19560,6 +19568,15 @@
      fn remove_binding(mut self, p: i64) {
          self.flush_hoppers()
          let old = self.bindings.remove(p) else return
 +        if old.ticker == PLUGIN_TICKER {
++            _ = self.machine_snapshots.remove(p)
 +            if let socket = self.machine_socket.copy() {
 +                let pos = BlockPos.unpack(p)
 +                if not unload_machine(socket, self.key, pos) {
@@ -155,7 +158,7 @@
          _ = self.resting.remove(p)
          if old.ticker == HOPPER_TICKER {
              self.hopper_pos_set.remove(p)
-@@ -19714,7 +19728,9 @@
+@@ -19714,7 +19731,9 @@
          if let regs = self.custom_block_entities {
              if let entry = regs.value.named(REGISTRY_BLOCK_ENTITY_TYPE, kind.copy()) {
                  if let PluginDef.BlockEntity(def) = entry.def {
@@ -166,13 +169,13 @@
                  }
              }
          }
-@@ -38461,6 +38477,81 @@
+@@ -38461,6 +38480,173 @@
  }
 
  impl Level {
-+    pub fn mod_level_tick(mut self, before: bool) {
++    pub fn mod_level_tick(mut self, before: bool, boundary: bool) {
 +        let socket = self.machine_socket.copy() else return
-+        if not level_tick(socket, self.key, self.game_time, before) {
++        if not level_tick(socket, self.key, self.game_time, before, boundary) {
 +            self.lines.push(Entry.warn("NeoForge level tick failed at {self.key}"))
 +        }
 +    }
@@ -200,49 +203,141 @@
 +        return none
 +    }
 +
-+    /// The callback runs synchronously between two native tickers. Validate the entire reply
-+    /// before touching either inventory, then notify comparators after both writes.
-+    pub fn tick_machine(mut self, pos: BlockPos, state: u32) -> u32? {
-+        let socket = self.machine_socket.copy() else return none
-+        if self.machine_timeout_at == some(self.game_time) { return none }
-+        let shared = self.shared_env() else return none
-+        let Env { facts: f, .. } = shared.value
-+        let (x, y, z) = (pos.x, pos.y, pos.z)
-+        let Tag.Compound(fields) = self.saved_block_entity(x, y, z) ?? Tag.End else return none
-+        var saved = fields.copy()
-+        let previous = saved.remove(String(CLIENT_DATA))
-+        let ok(power) = best_neighbour_signal(f, self, x, y, z, true) else return none
-+        let offer = self.machine_offer(f, pos)
-+        let timeout: u64 = if previous == none { 2000 } else { 250 }
-+        let result = match machine_tick(socket, self.key, self.game_time, pos, f, state, saved, power, offer, timeout) {
-+            ok(reply) => {
-+                if reply == none {
-+                    self.machine_timeout_at = some(self.game_time)
-+                    self.lines.push(Entry.warn("Machine worker unavailable at {self.key} {x} {y} {z}"))
++    pub fn queue_machine(mut self, pos: BlockPos, state: u32) {
++        if self.machine_socket != none { self.machine_queue.push((pos, state)) }
++    }
++
++    fn machine_output(mut self, f: Facts, pos: BlockPos) -> (BlockPos, usize)? {
++        let below = BlockPos { x: pos.x, y: pos.y - 1, z: pos.z }
++        if not self.hopper_pos_set.contains(below.pack()) or not self.ticks_block_entity(below) { return none }
++        let state = self.read_block(below.x, below.y, below.z) else return none
++        if not f.state_enabled(state) { return none }
++        if (self.block_entity_int(below.x, below.y, below.z, "TransferCooldown") ?? 0) > 0 { return none }
++        if self.causing and self.change_guarded(below.x, below.y, below.z) { return none }
++        let slots = self.reached_slots_at(below.x, below.y, below.z) else return none
++        for (slot, stack) in slots.enumerate() {
++            if stack == none { return some((below, slot)) }
++        }
++        return none
++    }
++
++    fn machine_neighbors(self, frames: List<MachineFrame>, seen: mut OpenHashSet<i64>) -> List<(BlockPos, u32)> {
++        var neighbors = List<(BlockPos, u32)>()
++        for frame in frames {
++            let pos = frame.pos
++            // Six faces plus the vertical clearance above multi-block machines.
++            for side in 0..13 {
++                let at = if side < 6 {
++                    BlockPos { x: pos.x + step_x(side), y: pos.y + step_y(side), z: pos.z + step_z(side) }
++                } else {
++                    BlockPos { x: pos.x, y: pos.y + side - 4, z: pos.z }
 +                }
++                if seen.contains(at.pack()) { continue }
++                seen.insert(at.pack())
++                let state = self.read_block(at.x, at.y, at.z) else continue
++                if state != AIR_STATE { neighbors.push((at, state)) }
++            }
++        }
++        return neighbors
++    }
++
++    /// Take one snapshot after native block entity ticks. A hopper can be both an
++    /// output and a neighbor's input, so reserve each inventory only once.
++    pub fn flush_machines(mut self, boundary: bool) -> List<(BlockPos, u32, u32)> {
++        var changes = List<(BlockPos, u32, u32)>()
++        if self.machine_queue.is_empty() {
++            self.mod_level_tick(false, boundary)
++            return changes
++        }
++        let queue = self.machine_queue.copy()
++        self.machine_queue.clear()
++        let socket = self.machine_socket.copy() else return changes
++        let shared = self.shared_env() else return changes
++        let Env { facts: f, .. } = shared.value
++        let items = self.shared_items.copy() else return changes
++        var frames = List<MachineFrame>()
++        var seen = OpenHashSet<i64>()
++        var reserved = OpenHashSet<i64>()
++        for (pos, state) in queue {
++            let (x, y, z) = (pos.x, pos.y, pos.z)
++            if seen.contains(pos.pack()) or self.read_block(x, y, z) != some(state) { continue }
++            let Tag.Compound(fields) = self.saved_block_entity(x, y, z) ?? Tag.End else continue
++            let ok(power) = best_neighbour_signal(f, self, x, y, z, true) else continue
++            var saved = fields.copy()
++            let previous = saved.remove(String(CLIENT_DATA))
++            var offer = self.machine_offer(f, pos)
++            if let input = offer.copy() {
++                if reserved.contains(input.hopper.pack()) { offer = none }
++                else { reserved.insert(input.hopper.pack()) }
++            }
++            var output = self.machine_output(f, pos)
++            if let (below, _) = output {
++                if reserved.contains(below.pack()) { output = none }
++                else { reserved.insert(below.pack()) }
++            }
++            let height = self.height_at(MOTION_BLOCKING, x, z) ?? (y + 1)
++            var revision: i64 = 0
++            if let last = self.machine_snapshots.find(pos.pack()) {
++                if last.state == state and last.saved == saved and last.client == previous {
++                    revision = last.revision
++                }
++            }
++            frames.push(MachineFrame { revision: revision, pos: pos, state: state, saved: saved, previous: previous, power: power, offer: offer, output: output, height: height })
++            seen.insert(pos.pack())
++        }
++        if frames.is_empty() {
++            self.mod_level_tick(false, boundary)
++            return changes
++        }
++        let neighbors = self.machine_neighbors(frames, mut seen)
++        self.machine_stats.ticks += 1
++        let results = match machine_batch(socket, self.key, self.game_time, f, items.value, frames, neighbors, boundary, mut self.machine_stats) {
++            ok(reply) => {
++                if reply == none { self.lines.push(Entry.warn("Machine worker unavailable at {self.key}")) }
 +                reply
 +            },
 +            err(problem) => {
-+                self.lines.push(Entry.warn("Machine tick failed at {self.key} {x} {y} {z}: {problem.message}"))
++                self.lines.push(Entry.warn("Machine batch failed at {self.key}: {problem.message}"))
 +                none
 +            },
 +        } else {
++            self.machine_snapshots.clear()
 +            let retry = self.game_time + 20
-+            self.rest_ticker(x, y, z, retry)
-+            return none
++            for frame in frames {
++                let pos = frame.pos
++                self.rest_ticker(pos.x, pos.y, pos.z, retry)
++            }
++            return changes
 +        }
-+        if result.accepted {
-+            let input = offer else return none
-+            let from = input.hopper
-+            if not self.set_container_slot_at(from.x, from.y, from.z, input.slot, input.rest) { return none }
++        for (i, result) in results.enumerate() {
++            let pos = frames[i].pos
++            let (x, y, z) = (pos.x, pos.y, pos.z)
++            if result.accepted {
++                let input = frames[i].offer.copy()!
++                let from = input.hopper
++                if not self.set_container_slot_at(from.x, from.y, from.z, input.slot, input.rest) { continue }
++            }
++            if let stack = result.extracted {
++                let (to, slot) = frames[i].output!
++                if not self.set_container_slot_at(to.x, to.y, to.z, slot, some(stack.copy())) { continue }
++            }
++            if let saved = result.saved {
++                let client = result.client.copy()!
++                let send = frames[i].previous != some(Tag.Compound(client.copy()))
++                if frames[i].saved != saved or send {
++                    if not self.put_custom_block_entity(x, y, z, some(saved.copy()), some(client.copy())) { continue }
++                    if send { self.block_updated(x, y, z) }
++                }
++                self.machine_snapshots.insert(pos.pack(), MachineSnapshot { revision: result.revision, state: result.state, saved: saved.copy(), client: some(Tag.Compound(client)) })
++            } else if let last = mut self.machine_snapshots.find(pos.pack()) {
++                last.revision = result.revision
++                last.state = result.state
++            }
++            if result.accepted { self.hopper_moved(frames[i].offer.copy()!.hopper) }
++            if result.extracted != none { self.hopper_moved(frames[i].output!.0) }
++            if result.state != frames[i].state { changes.push((pos, frames[i].state, result.state)) }
 +        }
-+        let send = previous != some(Tag.Compound(result.client.copy()))
-+        if saved != result.saved or send {
-+            if not self.put_custom_block_entity(x, y, z, some(result.saved), some(result.client)) { return none }
-+            if send { self.block_updated(x, y, z) }
-+        }
-+        if result.accepted { self.hopper_moved(offer!.hopper) }
-+        return if result.state != state { some(result.state) } else { none }
++        return changes
 +    }
 +
      /// Sets the custom block entity at x, y, z as its plugin's live instance says: what it saves,
@@ -250,16 +345,17 @@
      /// beside that under `CLIENT_DATA`. With none for either, that stays as it is. Whether there's
 --- a/src/server/network.calx
 +++ b/src/server/network.calx
-@@ -8,7 +8,7 @@
+@@ -8,7 +8,8 @@
 
  import protocol.configuration.{ClientboundRegistryData}
  import protocol.common.{ClientboundUpdateTags}
 -import server.runtime.{ModResult, add_roots, mod_event}
++import server.machines.{MachineStats}
 +import server.runtime.{BlockInteraction, ModMenu, ModResult, add_roots, mod_event}
 
  import server.address_limit.{LatelyNamed, is_public}
  import server.neoforge.{NeoForgeData, frozen_mapping}
-@@ -1017,6 +1017,9 @@
+@@ -1017,6 +1018,9 @@
      mod_commands: List<String> = []
      mod_level: i32? = none
      mod_tabs: List<u8> = []
@@ -269,18 +365,49 @@
      neoforge_query: List<u8> = []
      pending_plugin_pack: PluginPackUpdate? = none
      debug_info: ClientDebugInfo = ClientDebugInfo()
-@@ -22402,7 +22405,10 @@
-             // The thread's panic context names the level, as `tickChildren` fills a crash
-             // report's `Affected level` (CAL-1044).
+@@ -22033,6 +22037,11 @@
+                     let target = millis_text(u64.wrap(self.tick_rate.nanos))
+                     self.success(source, Component.translatable("commands.tick.query.rate.running", [Component.literal(rate.copy()), Component.literal(busy.copy()), Component.literal(target)]), false, replay_check: false)
+                 }
++                var stats = MachineStats {}
++                for d in self.all_levels() { stats.add(self.levels[d].machine_stats) }
++                if self.levels[0].machine_socket != none {
++                    self.success(source, Component.literal(stats.summary()), false, replay_check: false)
++                }
+                 var samples = self.tick_times.copy()
+                 while samples.len() < 100 {
+                     samples.push(0)
+@@ -22398,11 +22407,26 @@
+         self.player_callbacks(PluginPhase.World)
+         self.profiler.lap(STEP_PLUGIN_TURNS)
+         self.observe_hands()
+-        for d in self.all_levels() {
+-            // The thread's panic context names the level, as `tickChildren` fills a crash
+-            // report's `Affected level` (CAL-1044).
++        let dimensions = self.all_levels()
++        var active = List<usize>()
++        if self.tick_rate.runs {
++            for d in dimensions {
++                if self.levels[d].ticking_chunk_count() > 0 { active.push(d) }
++            }
++        }
++        for d in dimensions {
              push_context_values("level", [i64.wrap(d)])
-+            let active = self.tick_rate.runs and self.levels[d].ticking_chunk_count() > 0
-+            if active { self.levels[d].mod_level_tick(true) }
++            let ticking = active.contains(d)
++            if ticking { self.levels[d].mod_level_tick(true, d == active[0]) }
              self.tick_level(d)
-+            if active { self.levels[d].mod_level_tick(false) }
++            if ticking {
++                let last = d == active[active.len() - 1]
++                for (pos, state, next) in self.levels[d].flush_machines(last) {
++                    if self.levels[d].read_block(pos.x, pos.y, pos.z) == some(state) {
++                        _ = self.write_block(d, pos.x, pos.y, pos.z, next, 3)
++                    }
++                }
++            }
              pop_context()
              // What the codec threads have encoded goes as the tick goes on (D576).
              let p_enc_0 = self.profiler.clock_ns()
-@@ -35655,7 +35661,7 @@
+@@ -35655,7 +35679,7 @@
                      return open
                  }
                  // What its codec checks as it's read stops the connection now, not as it'd run.
@@ -289,7 +416,7 @@
                      self.fault(mut con, decode_exception(fault))
                      return false
                  }
-@@ -35739,7 +35745,7 @@
+@@ -35739,7 +35763,7 @@
          let r = Reader.new(packet_bytes(id, body))
          let ok(got) = isolate_owned(PlayBytes { reader: r, test: false }, decode_play) else return false
          let p = got.got else return false
@@ -298,7 +425,7 @@
      }
 
      // Whether the connection's `_id` query property matches `allowed-connection-ids`, matching
-@@ -37594,7 +37600,10 @@
+@@ -37594,7 +37618,10 @@
                          return false
                      }
                      con.neoforge_query.clear()
@@ -309,7 +436,7 @@
                          con.hooks.client_channels.insert(ch.copy())
                      }
                      self.send_nf_payload(mut con, "neoforge", "network", setup.network.copy())
-@@ -38276,6 +38285,10 @@
+@@ -38276,6 +38303,10 @@
      }
 
      fn dispatch_mod(mut self, con: mut Connection, event: String, text: String) -> ModResult? {
@@ -320,7 +447,7 @@
          let socket = variable("CALXFORGE_SOCKET") else return none
          let p = con.profile.copy() else return none
          var w = Writer.new()
-@@ -38302,6 +38315,11 @@
+@@ -38302,6 +38333,11 @@
              w.bool(item != none)
              if let stack = item { w.nbt(stack) }
          }
@@ -332,7 +459,7 @@
          let items = self.packet_items.copy() else return none
          if w.problem() != none { return none }
          let result = mod_event(socket, w.into_bytes(), items) else {
-@@ -38309,6 +38327,31 @@
+@@ -38309,6 +38345,31 @@
              if event != "leave" { self.system_message(mut con, Component.literal("NeoForge event failed").colored("red")) }
              return none
          }
@@ -364,7 +491,7 @@
          // Apply only fully decoded and saveable inventory changes.
          if con.player.status.xp_level != result.xp_level or con.player.status.xp_progress != result.xp_progress or con.player.status.xp_total != result.xp_total {
              con.player.status.xp_level = result.xp_level
-@@ -38322,7 +38365,14 @@
+@@ -38322,7 +38383,14 @@
              con.player.inventory.set_slot(id, con.player.selected, stack.copy())
          }
          if event != "leave" {
@@ -380,22 +507,19 @@
              for drop in result.drops { self.drop_unfit(mut con, drop) }
              for (group, ticks) in result.cooldowns { self.add_cooldown(mut con, group, ticks) }
              for (overlay, message) in result.messages {
-@@ -39677,7 +39727,13 @@
+@@ -39677,7 +39745,10 @@
 
      fn block_entity_callback(mut self, d: usize, pos: BlockPos, state: u32, id: u32, generation: u32) {
          if self.levels[d].read_block(pos.x, pos.y, pos.z) != some(state) { return }
 -        let caller = self.callback_caller(REGISTRY_BLOCK_ENTITY_TYPE, id) else return
 +        let caller = self.callback_caller(REGISTRY_BLOCK_ENTITY_TYPE, id) else {
-+            let next = self.levels[d].tick_machine(pos, state) else return
-+            if self.levels[d].read_block(pos.x, pos.y, pos.z) == some(state) {
-+                _ = self.write_block(d, pos.x, pos.y, pos.z, next, 3)
-+            }
++            self.levels[d].queue_machine(pos, state)
 +            return
 +        }
          let world = self.plugin_world_handle(d)
          let rest = BlockTickCall { world: world, x: pos.x, y: pos.y, z: pos.z, state: state }.encode()
          _ = self.call_back(d, caller, BLOCK_CALLBACK_TICK, rest, pos.x >> 4, pos.z >> 4, generation)
-@@ -52067,6 +52123,10 @@
+@@ -52067,6 +52138,10 @@
      // menu's. A click vanilla throws on is logged and disconnects the player, `packet_failed`
      // (CAL-3028).
      fn container_click(mut self, con: mut Connection, c: ServerboundContainerClick) -> bool {
@@ -406,7 +530,7 @@
          var click = match self.click_of(c) {
              ClickRead.Unready => return true,
              ClickRead.Fault(f) => {
-@@ -52202,6 +52262,10 @@
+@@ -52202,6 +52277,10 @@
      // `doCloseContainer`, as `handleContainerClose` runs it whatever container the client names:
      // the container's menu they have open closed (CAL-144), else the inventory menu's `removed`.
      fn close_menu(mut self, con: mut Connection) {
@@ -417,7 +541,7 @@
          if con.player.container != none or con.player.live_menu != none {
              self.close_container(mut con)
          } else {
-@@ -52272,6 +52336,7 @@
+@@ -52272,6 +52351,7 @@
      // `closeContainer`, and the next container ID, from 1 to 100. False, and nothing done, until
      // the item registries are read.
      fn menu_opening(mut self, con: mut Connection) -> bool {
@@ -425,7 +549,7 @@
          if not self.items_ready() {
              return false
          }
-@@ -54983,6 +55048,10 @@
+@@ -54983,6 +55063,10 @@
      // `closeContainer`: the client told its menu's closed, `ClientboundContainerClosePacket`,
      // then `doCloseContainer` (CAL-144).
      fn close_and_tell(mut self, con: mut Connection) {
@@ -436,7 +560,7 @@
          let id = match con.player.container {
              some(open) => open.id,
              none => if let live = con.player.live_menu { live.window } else { 0 },
-@@ -57624,7 +57693,11 @@
+@@ -57624,7 +57708,11 @@
                  if con.player.container != none {
                      invalidate = true
                  }
@@ -449,7 +573,7 @@
                  if not self.container_valid(con) {
                      invalidate = true
                      self.close_and_tell(mut con)
-@@ -107345,6 +107418,65 @@
+@@ -107345,6 +107433,65 @@
          return outcome.cancelled
      }
 
@@ -515,7 +639,7 @@
      // `handleUseItemOn` (CAL-139): the player using what one hand holds on the block they clicked.
      // The sequence number's acked as the connection next ticks, the most of those asked, one below
      // 0 throwing before anything's done, which disconnects them (CAL-3028); a hand past the last is
-@@ -107434,6 +107566,14 @@
+@@ -107434,6 +107581,14 @@
              // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
              var consumed = false
              if not self.demo_over(mut con) {
@@ -530,7 +654,7 @@
                  let answer = self.live_answers_use(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z))
                  if answer == 1 {
                      consumed = true
-@@ -117654,6 +117794,10 @@
+@@ -117654,6 +117809,10 @@
              // `calcite:expect/NAME` that a connection for NAME is opening, whose hello the next
              // tick waits for (CAL-1345).
              PlayIn.CustomPayload(c) => {
@@ -541,7 +665,7 @@
                  if c.channel.namespace == "calcite" and c.channel.path == "local_chat_v1" and con.local_chat_owner != none {
                      return self.local_chat(mut con, c.payload)
                  }
-@@ -117875,6 +118019,9 @@
+@@ -117875,6 +118034,9 @@
                  return self.container_click(mut con, c)
              },
              PlayIn.ContainerClose(c) => {
@@ -551,7 +675,7 @@
                  if let open = con.player.container {
                      if open.virtual_slots != none and c.container_id != open.id { return true }
                  }
-@@ -127192,7 +127339,7 @@
+@@ -127192,7 +127354,7 @@
      // Why a play packet doesn't read, as its codec checks it before vanilla hands it to the
      // server thread: an action past its kind's last, a click's or a creative slot's items
      // (CAL-150), a bundle selection under -1, and a beacon effect that isn't in the registry.
@@ -560,7 +684,7 @@
          match p {
              PlayIn.PlayerAction(a) => {
                  if a.action < 0 or a.action >= ACTIONS {
-@@ -127210,6 +127357,10 @@
+@@ -127210,6 +127372,10 @@
                  }
              },
              PlayIn.ContainerClick(c) => {
@@ -571,7 +695,7 @@
                  if let ClickRead.Fault(f) = self.click_of(c) {
                      return some(f)
                  }
-@@ -166529,6 +166680,7 @@
+@@ -166529,6 +166695,7 @@
      }
 
      fn take_out_with(mut self, con: mut Connection, goodbye: bool, journal_fresh: bool) -> bool {

@@ -2,12 +2,14 @@ package com.calcite.dumper.worker;
 
 import com.calcite.dumper.BlockInteraction;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.FluidState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -24,69 +26,98 @@ abstract class BlockLevelMixin implements LevelAccessor {
 
     @Override public boolean hasChunk(int x, int z) {
         var view = BlockInteraction.view((Level) (Object) this);
-        if (view == null) return LevelAccessor.super.hasChunk(x, z);
-        return SectionPos.blockToSectionCoord(view.pos().getX()) == x
-                && SectionPos.blockToSectionCoord(view.pos().getZ()) == z;
+        return view == null ? LevelAccessor.super.hasChunk(x, z) : view.hasChunk(x, z);
+    }
+
+    @Override public boolean canSeeSky(BlockPos pos) {
+        var level = (Level) (Object) this;
+        var view = BlockInteraction.view(level);
+        if (view == null) return LevelAccessor.super.canSeeSky(pos);
+        // Calcite supplies the motion-blocking height, not a light engine.
+        var height = view.height(pos.getX(), pos.getZ());
+        return height != null && level.dimensionType().hasSkyLight() && pos.getY() >= height;
+    }
+
+    @Inject(method = "getHeight", at = @At("HEAD"), cancellable = true)
+    private void calxforge$height(Heightmap.Types type, int x, int z, CallbackInfoReturnable<Integer> ci) {
+        var level = (Level) (Object) this;
+        var view = BlockInteraction.view(level);
+        if (view == null) return;
+        var height = view.height(x, z);
+        ci.setReturnValue(height == null ? level.getMinY() : height);
+    }
+
+    @Inject(method = "getChunk(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Lnet/minecraft/world/level/chunk/ChunkAccess;",
+            at = @At("HEAD"), cancellable = true)
+    private void calxforge$chunk(int x, int z, ChunkStatus status, boolean create, CallbackInfoReturnable<ChunkAccess> ci) {
+        if (BlockInteraction.view((Level) (Object) this) == null) return;
+        if (create) throw new UnsupportedOperationException("Cannot create chunks in a native snapshot");
+        ci.setReturnValue(null);
     }
 
     @Override public boolean hasNeighborSignal(BlockPos pos) {
-        var view = BlockInteraction.view((Level) (Object) this, pos);
-        return view == null ? LevelAccessor.super.hasNeighborSignal(pos) : view.power() > 0;
+        var view = BlockInteraction.view((Level) (Object) this);
+        return view == null ? LevelAccessor.super.hasNeighborSignal(pos) : view.block(pos).power() > 0;
     }
 
     @Override public int getBestNeighborSignal(BlockPos pos) {
-        var view = BlockInteraction.view((Level) (Object) this, pos);
+        var view = BlockInteraction.view((Level) (Object) this);
         if (view == null) return LevelAccessor.super.getBestNeighborSignal(pos);
-        return view.power();
+        return view.block(pos).power();
     }
 
     @Inject(method = "isLoaded", at = @At("HEAD"), cancellable = true)
     private void calxforge$loaded(BlockPos pos, CallbackInfoReturnable<Boolean> ci) {
         var view = BlockInteraction.view((Level) (Object) this);
-        if (view != null) ci.setReturnValue(view.pos().equals(pos));
+        if (view != null) ci.setReturnValue(view.blocks().containsKey(pos));
     }
 
     @Inject(method = "getBlockState", at = @At("HEAD"), cancellable = true)
     private void calxforge$state(BlockPos pos, CallbackInfoReturnable<BlockState> ci) {
-        var view = BlockInteraction.view((Level) (Object) this, pos);
-        if (view != null) ci.setReturnValue(view.state());
+        var view = BlockInteraction.view((Level) (Object) this);
+        if (view != null) ci.setReturnValue(view.block(pos).state());
     }
 
     @Inject(method = "getFluidState", at = @At("HEAD"), cancellable = true)
     private void calxforge$fluid(BlockPos pos, CallbackInfoReturnable<FluidState> ci) {
-        var view = BlockInteraction.view((Level) (Object) this, pos);
-        if (view != null) ci.setReturnValue(view.state().getFluidState());
+        var view = BlockInteraction.view((Level) (Object) this);
+        if (view != null) ci.setReturnValue(view.block(pos).state().getFluidState());
     }
 
     @Inject(method = "getBlockEntity", at = @At("HEAD"), cancellable = true)
     private void calxforge$entity(BlockPos pos, CallbackInfoReturnable<BlockEntity> ci) {
-        var view = BlockInteraction.view((Level) (Object) this, pos);
-        if (view != null) ci.setReturnValue(view.entity());
+        var view = BlockInteraction.view((Level) (Object) this);
+        if (view != null) ci.setReturnValue(view.block(pos).entity());
     }
 
     @Inject(method = "setBlock", at = @At("HEAD"), cancellable = true)
     private void calxforge$setState(BlockPos pos, BlockState state, int flags, int recursion,
                                    CallbackInfoReturnable<Boolean> ci) {
-        var view = BlockInteraction.view((Level) (Object) this, pos);
+        var level = (Level) (Object) this;
+        var view = BlockInteraction.view(level);
         if (view == null) return;
-        if (!view.ticking() || view.state().getBlock() != state.getBlock()
-                || !view.entity().isValidBlockState(state)) {
+        var block = view.block(pos);
+        if (!view.ticking() || block.entity() == null || block.state().getBlock() != state.getBlock()
+                || !block.entity().isValidBlockState(state)) {
             throw new UnsupportedOperationException("Cannot replace native block at " + pos);
         }
-        boolean changed = view.state() != state;
-        if (changed) view.entity().setBlockState(state);
+        boolean changed = block.state() != state;
+        if (changed) {
+            block.entity().setBlockState(state);
+            level.invalidateCapabilities(pos);
+        }
         ci.setReturnValue(changed);
     }
 
     // The response carries the complete save and state. Calcite owns chunk dirtiness and neighbors.
     @Inject(method = "blockEntityChanged", at = @At("HEAD"), cancellable = true)
     private void calxforge$dirty(BlockPos pos, CallbackInfo ci) {
-        if (BlockInteraction.view((Level) (Object) this, pos) != null) ci.cancel();
+        if (BlockInteraction.view((Level) (Object) this) != null) ci.cancel();
     }
 
     @Inject(method = "updateNeighbourForOutputSignal", at = @At("HEAD"), cancellable = true)
     private void calxforge$comparator(BlockPos pos, Block block, CallbackInfo ci) {
-        if (BlockInteraction.view((Level) (Object) this, pos) != null) ci.cancel();
+        if (BlockInteraction.view((Level) (Object) this) != null) ci.cancel();
     }
 
     @Inject(method = "destroyBlock", at = @At("HEAD"))

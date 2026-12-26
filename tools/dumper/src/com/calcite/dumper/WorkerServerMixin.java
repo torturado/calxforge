@@ -37,6 +37,9 @@ abstract class WorkerServerMixin {
         // spawn selection in createLevels and ticket activation in prepareLevels.
         server.getWorldData().overworldData().setInitialized(true);
         createLevels();
+        // A fresh worker already has level.dat. Persist its matching dimension
+        // settings before accepting callbacks so an interrupted first run can reopen.
+        server.getDataStorage().saveAndJoin();
         ServerLifecycleHooks.handleServerStarting(server);
         return true;
     }

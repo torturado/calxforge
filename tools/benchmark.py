@@ -3,9 +3,10 @@
 import argparse
 import asyncio
 from collections import deque
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,56 @@ CLIENT = Path(__file__).with_name("bench_clients.py")
 SPRINT = r"Sprint completed with (\d+) ticks per second, or ([\d.]+) ms per tick"
 PERCENTILES = r"P50: ([\d.]+)ms P95: ([\d.]+)ms P99: ([\d.]+)ms\. Sample: 100"
 WORKER = "CalxForge worker stopped with 0 ticks and 0 loaded chunks"
+MACHINES = (r"CalxForge machines ticks=(\d+) callbacks=(\d+) calls=(\d+) "
+            r"sent=(\d+) received=(\d+) elapsed_ns=(\d+) "
+            r"java_ns=(\d+) codecs_ns=(\d+) native_ns=(\d+) nbt=(\d+)\b")
+COUNTERS = ("machine_ticks", "machine_callbacks", "machine_calls", "machine_sent_bytes",
+            "machine_received_bytes", "machine_elapsed_ns", "machine_java_ns",
+            "machine_codecs_ns", "machine_native_ns", "machine_nbt_bytes")
+
+
+def factory_config(path):
+    with path.open(encoding="utf-8") as stream:
+        config = json.load(stream)
+    if not isinstance(config, dict) or set(config) - {"meter"} != {"chains", "setup", "output", "expect"}:
+        raise ValueError("Expected factory JSON with chains, setup, output and expect")
+    if "meter" in config:
+        meter = config["meter"]
+        if not isinstance(meter, dict) or set(meter) != {"position", "path", "per_tick"}:
+            raise ValueError("Expected meter position, path and per_tick")
+        if not isinstance(meter["position"], str) or not meter["position"].isprintable():
+            raise ValueError("Expected a relative meter position")
+        check_position(meter["position"].split())
+        if not isinstance(meter["path"], str) or not re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*", meter["path"]):
+            raise ValueError("Expected a numeric meter data path")
+        rate = meter["per_tick"]
+        if type(rate) not in (int, float) or not rate or not math.isfinite(rate):
+            raise ValueError("Expected a nonzero meter rate")
+    if type(config["chains"]) is not int or not 1 <= config["chains"] <= 16:
+        raise ValueError("Expected 1–16 factory chains")
+    if not isinstance(config["setup"], list) or not config["setup"]:
+        raise ValueError("Expected a nonempty setup array")
+    for value in [*config["setup"], config["output"], config["expect"]]:
+        if not isinstance(value, str) or not value or value != value.strip() or not value.isprintable():
+            raise ValueError("Expected nonempty single-line factory strings")
+    check_position(config["output"].split())
+    for command in config["setup"]:
+        parts = command.split()
+        if parts[0] == "fill" and len(parts) >= 8:
+            check_position(parts[4:7])
+        elif parts[0] != "setblock" or len(parts) < 5:
+            raise ValueError(f"Expected a relative setblock or fill command: {command}")
+        check_position(parts[1:4])
+    return config
+
+
+def check_position(coords):
+    # Keep every chain inside its own chunk and the volume cleared between sprints.
+    if len(coords) != 3:
+        raise ValueError(f"Expected three relative coordinates: {coords}")
+    for coord, low, high in zip(coords, (-7, -5, -7), (7, 10, 7), strict=True):
+        if not re.fullmatch(r"~(?:-?[0-9]+)?", coord) or not low <= int(coord[1:] or 0) <= high:
+            raise ValueError(f"Expected relative coordinates within ~-7 ~-5 ~-7 to ~7 ~10 ~7: {coords}")
 
 
 def digest(path):
@@ -65,11 +116,12 @@ def prepare(args, root, native, port):
                    {"block": "minecraft:dirt", "height": 2},
                    {"block": "minecraft:grass_block", "height": 1}],
     })
+    terrain = ("level-type=minecraft:normal\ngenerate-structures=true\n" if args.factory else
+               f"level-type=minecraft:flat\ngenerator-settings={flat}\ngenerate-structures=false\n")
     (root / "server.properties").write_text(
         f"server-port={port}\nserver-ip=127.0.0.1\nwhite-list=false\nonline-mode=false\n"
         f"enforce-secure-profile=false\nmax-players={args.players}\nlevel-seed=12345\n"
-        "level-type=minecraft:flat\ngamemode=creative\ndifficulty=peaceful\n"
-        f"generator-settings={flat}\ngenerate-structures=false\n"
+        f"{terrain}gamemode=creative\ndifficulty=peaceful\n"
         "view-distance=6\nsimulation-distance=6\nuse-native-transport=false\n"
         "spawn-protection=0\npause-when-empty-seconds=-1\n")
     return command
@@ -92,7 +144,8 @@ class Console:
                 if WORKER in text:
                     self.worker_stopped = True
                 if any(error in text for error in ("Calcite event failed", "lost connection:",
-                                                   " failed for Bench", "Machine tick failed",
+                                                   " failed for Bench", "Machine batch failed",
+                                                   "Feature callback failed",
                                                    "Machine unload failed", "Machine worker unavailable",
                                                    "NeoForge level tick failed")):
                     raise RuntimeError(text)
@@ -149,41 +202,111 @@ async def check_machine(console, args):
         await console.expect("Changed the block at ")
 
 
-async def setup(console, args):
+def origins(factory):
+    for i in range(factory["chains"]):
+        yield f"execute positioned {8 + 16 * (i % 4)} 240 {-8 - 16 * (i // 4)}"
+
+
+async def arm_factory(console, factory):
+    for origin in origins(factory):
+        for command in factory["setup"]:
+            console.send(f"{origin} run {command}")
+        console.send(f"{origin} unless items block {factory['output']} container.* *")
+        for command in factory["setup"]:
+            pattern = "Changed the block at " if command.startswith("setblock") else "Successfully filled "
+            reply = await console.expect(f"{pattern}|Could not set the block|No blocks were filled|Test ")
+            if reply[0] != pattern:
+                raise RuntimeError(f"Factory setup failed: {origin} run {command}")
+        if (await console.expect("Test (passed|failed)"))[1] != "passed":
+            raise RuntimeError(f"Expected an empty output container at {origin}")
+
+
+async def check_factory(console, factory):
+    counts = []
+    for origin in origins(factory):
+        console.send(f"{origin} if block {factory['output']} {factory['expect']}")
+        console.send(f"{origin} if items block {factory['output']} container.* *")
+    for origin in origins(factory):
+        if (await console.expect("Test (passed|failed)"))[1] != "passed":
+            raise RuntimeError(f"Factory output predicate failed at {origin}")
+        result = await console.expect(r"Test passed\. Count: (\d+)|Test failed")
+        counts.append(int(result[1] or 0))
+    if len(set(counts)) != 1 or not counts[0]:
+        raise RuntimeError(f"Expected equal positive output in every container, got {counts}")
+    return sum(counts)
+
+
+def chunk_grid(x, z):
+    return [(x + dx, z + dz) for dx in range(0, 64, 16) for dz in range(0, 64, 16)]
+
+
+async def loaded_chunks(console, positions):
+    for x, z in positions:
+        console.send(f"execute if loaded {x} 0 {z}")
+    loaded = set()
+    for pos in positions:
+        reply = await console.expect("Test (passed|failed)", 120)
+        if reply[1] == "passed":
+            loaded.add(pos)
+    return loaded
+
+
+async def wait_loaded(console, positions):
+    async with asyncio.timeout(240):
+        pending = set(positions)
+        while pending:
+            pending -= await loaded_chunks(console, pending)
+            if pending:
+                await asyncio.sleep(0.1)
+
+
+async def setup(console, args, native):
     console.send("gamerule minecraft:spawn_mobs false")
     await console.expect("spawn_mobs .*false")
+    y = 220 if args.factory else -60
     if args.groups == 1:
-        console.send("tp @a -4.5 -60 -4.5")
-        await console.expect("Teleported ")
+        console.send(f"tp @a -4.5 {y} -4.5")
+        await console.expect("Teleported ", 120)
     else:
         for index in range(args.players):
             x = 256 * (index % args.groups) - 4.5
-            console.send(f"tp Bench{index + 1:03d} {x} -60 -4.5")
-            await console.expect("Teleported ")
+            console.send(f"tp Bench{index + 1:03d} {x} {y} -4.5")
+            await console.expect("Teleported ", 120)
     console.send("forceload add 0 0 31 31")
     await console.expect("Marked 4 chunks")
-    console.send("fill 0 -60 0 31 -60 31 minecraft:hopper")
+    if args.factory:
+        console.send("forceload add 0 -64 63 -1")
+        await console.expect("Marked 16 chunks")
+        await wait_loaded(console, chunk_grid(0, -64) + [(0, 0), (0, 16), (16, 0), (16, 16), (-5, -5), (-1, 0)])
+        console.send("fill -7 219 -7 -1 219 0 minecraft:stone")
+        await console.expect("Successfully filled ")
+    console.send(f"fill 0 {y} 0 31 {y} 31 minecraft:hopper")
     await console.expect("filled 1024 block")
     for x in range(0, 32, 4):
         for z in range(0, 32, 4):
-            console.send(f"summon armor_stand {x}.5 -55 {z}.5")
+            console.send(f"summon armor_stand {x}.5 {y+5} {z}.5")
             await console.expect("Summoned new Armor Stand")
-    console.send("setblock -1 -60 0 minecraft:redstone_block")
-    console.send("setblock -2 -60 0 minecraft:redstone_wire")
-    console.send("execute if block -2 -60 0 minecraft:redstone_wire[power=15] run say circuit_on")
+    console.send(f"setblock -1 {y} 0 minecraft:redstone_block")
+    console.send(f"setblock -2 {y} 0 minecraft:redstone_wire")
+    console.send(f"execute if block -2 {y} 0 minecraft:redstone_wire[power=15] run say circuit_on")
     await console.expect("circuit_on")
     if args.use_item:
         console.send("experience add @a 100 points")
         console.send(f"give @a {args.use_item}")
         await console.expect(r"Gave 1 \[")
-    await arm_machine(console, args)
-    console.send(f"tick sprint {args.ticks}")
-    await console.expect(SPRINT, 240)
-    await check_machine(console, args)
-    console.send("execute if entity @e[type=armor_stand,y=-60,dy=2,x=0,dx=31,z=0,dz=31]")
+    if args.factory:
+        console.send("tick freeze")
+        await console.expect("The game is frozen")
+        await factory_sprint(console, args, native, 0)
+    else:
+        await arm_machine(console, args)
+        console.send(f"tick sprint {args.ticks}")
+        await console.expect(SPRINT, 240)
+        await check_machine(console, args)
+    console.send(f"execute if entity @e[type=armor_stand,y={y},dy=2,x=0,dx=31,z=0,dz=31]")
     await console.expect(r"Test passed\. Count: 64\b")
-    console.send("setblock -1 -60 0 minecraft:air")
-    console.send("execute if block -2 -60 0 minecraft:redstone_wire[power=0] run say circuit_off")
+    console.send(f"setblock -1 {y} 0 minecraft:air")
+    console.send(f"execute if block -2 {y} 0 minecraft:redstone_wire[power=0] run say circuit_off")
     await console.expect("circuit_off")
 
 
@@ -219,22 +342,92 @@ def resources(server):
                   swap_mib=(swap + end_swap) / 2)
 
 
-async def read_progress(console, args):
+async def read_progress(console, args, native, *, sample_meters=False):
+    meter = args.factory.get("meter") if args.factory and sample_meters else None
     console.send("time query gametime")
     if args.machine:
         console.send(f"data get block -7 -60 -7 {args.meter}")
+    if meter:
+        for origin in origins(args.factory):
+            console.send(f"{origin} run data get block {meter['position']} {meter['path']}")
+    if args.factory:
+        console.send("tick query")
     clock = await console.expect(r"The game time is (\d+) tick")
     reading = None
+    counters = {}
+    live = None
     if args.machine:
-        meter = await console.expect(r"-7, -60, -7 has the following block data: (-?\d+)L?\b")
-        reading = int(meter[1])
-    return int(clock[1]), reading
+        value = await console.expect(r"-7, -60, -7 has the following block data: (-?\d+)L?\b")
+        reading = int(value[1])
+    if meter:
+        reading = []
+        for origin in origins(args.factory):
+            value = await console.expect(r"has the following block data: (-?\d+)L?\b|P50:|Found no elements")
+            if value[1] is None:
+                raise RuntimeError(f"Missing factory meter at {origin}")
+            reading.append(int(value[1]))
+    if args.factory:
+        if native:
+            report = await console.expect(MACHINES + "|P50:")
+            if report[1] is None:
+                raise RuntimeError("Expected CalxForge machine counters before tick query percentiles")
+            counters = dict(zip(COUNTERS, map(int, report.groups()), strict=True))
+        live = await console.expect(PERCENTILES)
+    return int(clock[1]), reading, counters, live
 
 
-async def measure(console, args):
+def counter_delta(before, after):
+    delta = {key: after[key] - value for key, value in before.items()}
+    if delta and (min(delta.values()) < 0 or not delta["machine_calls"] or not delta["machine_ticks"]):
+        raise RuntimeError(f"Invalid machine counter deltas: {delta}")
+    return delta
+
+
+async def factory_sprint(console, args, native, index):
+    await arm_factory(console, args.factory)
+    # Each fresh world uses disjoint regions well outside the players' view and
+    # the generation halo of earlier requests. Count only the 16 requested chunks.
+    x = 8192 + index * 1024
+    area = f"{x} 8192 {x+63} 8255"
+    targets = chunk_grid(x, 8192)
+    if await loaded_chunks(console, targets):
+        raise RuntimeError(f"Generation targets already loaded: {area}")
+    start, _, before, _ = await read_progress(console, args, native)
+    # Index zero warms up the world and worker before sampling the process tree.
+    interval = resources(psutil.Process(console.process.pid)) if index else nullcontext({})
+    with interval as sample:
+        # A frozen 26.4 server resumes for one ordinary tick before the timed ticks.
+        console.send(f"tick sprint {args.ticks - 1}")
+        console.send(f"forceload add {area}")
+        await console.expect("Marked 16 chunks", 120)
+        report = await console.expect(SPRINT, 240)
+        finished = time.monotonic()
+        await wait_loaded(console, targets)
+        sample["chunk_wait_s"] = time.monotonic() - finished
+    end, _, after, _ = await read_progress(console, args, native)
+    if end - start != args.ticks:
+        raise RuntimeError(f"Factory advanced {end - start} ticks, expected {args.ticks}")
+    delta = counter_delta(before, after)
+    if native and delta["machine_ticks"] != args.ticks:
+        raise RuntimeError(f"Expected a machine batch on every game tick, got {delta}")
+    production = await check_factory(console, args.factory)
+    console.send(f"forceload remove {area}")
+    await console.expect("Unmarked 16 chunks")
+    for origin in origins(args.factory):
+        console.send(f"{origin} run fill ~-7 ~-5 ~-7 ~7 ~10 ~7 minecraft:air")
+    for _ in origins(args.factory):
+        await console.expect("Successfully filled ")
+    return dict(tps=int(report[1]), mspt=float(report[2]), ticks=end - start, production=production,
+                new_chunks=len(targets), **delta, **sample)
+
+
+async def measure(console, args, native):
     server = psutil.Process(console.process.pid)
     samples = []
-    for _ in range(args.sprints):
+    for index in range(1, args.sprints + 1):
+        if args.factory:
+            samples.append(await factory_sprint(console, args, native, index))
+            continue
         await arm_machine(console, args)
         with resources(server) as sample:
             console.send(f"tick sprint {args.ticks}")
@@ -242,30 +435,48 @@ async def measure(console, args):
         await check_machine(console, args)
         samples.append(dict(tps=int(report[1]), mspt=float(report[2]), **sample))
     # Keep the same machine running while clients interact at 20 TPS.
-    await arm_machine(console, args)
+    if args.factory:
+        await arm_factory(console, args.factory)
+        console.send("tick unfreeze")
+        await console.expect("The game is running normally")
+        # Allow the real-time scheduler to settle after the last sprint.
+        await asyncio.sleep(2)
+    else:
+        await arm_machine(console, args)
     with resources(server) as realtime:
-        start, before = await read_progress(console, args)
+        start, before, counters, _ = await read_progress(console, args, native, sample_meters=True)
         await asyncio.sleep(6)
-        end, after = await read_progress(console, args)
+        end, after, final_counters, live = await read_progress(console, args, native, sample_meters=True)
     ticks = end - start
-    realtime.update(ticks=ticks, tps=ticks / realtime["wall_s"])
+    realtime.update(ticks=ticks, tps=ticks / realtime["wall_s"], **counter_delta(counters, final_counters))
     if ticks < 116 or ticks > 124:
         raise RuntimeError(f"Expected six seconds at 20 TPS, got {realtime}")
     if args.machine:
         realtime.update(meter_start=before, meter_end=after)
         if abs(after - before - ticks * args.per_tick) > 2 * abs(args.per_tick):
             raise RuntimeError(f"Machine did not keep up with game time: {realtime}")
-    console.send("tick query")
-    live = await console.expect(PERCENTILES)
+    if not args.factory:
+        console.send("tick query")
+        live = await console.expect(PERCENTILES)
     console.send("list")
     await console.expect(f"There are {args.players} of a max of ")
     realtime.update(zip(("p50_mspt", "p95_mspt", "p99_mspt"), map(float, live.groups())))
     result = dict(sprints=samples, realtime=realtime)
-    if args.machine:
+    if args.factory and "meter" in args.factory:
+        rate = args.factory["meter"]["per_tick"]
+        progress = [b - a for a, b in zip(before, after, strict=True)]
+        if any(abs(change - ticks * rate) > 1 + 2 * abs(rate) for change in progress):
+            raise RuntimeError(f"Factory progress over {ticks} ticks: {before} to {after}")
+        result["live_meters"] = {"start": before, "end": after}
+        realtime.update(min_progress=min(progress), max_progress=max(progress))
+    if args.machine or args.factory:
         # Finish this batch outside the real-time sample and verify the same output.
         console.send(f"tick sprint {args.ticks}")
         await console.expect(SPRINT, 240)
-        await check_machine(console, args)
+        if args.factory:
+            result["live_batch_production"] = await check_factory(console, args.factory)
+        else:
+            await check_machine(console, args)
         result["verified_batches"] = args.sprints + 2
     if args.use_item:
         # Check the observable effect of alternating use on an XP storage item.
@@ -303,8 +514,8 @@ async def trial(args, native):
                     ready = await asyncio.wait_for(group.stdout.readline(), 130)
                     if ready.strip() != b"READY":
                         raise RuntimeError(f"Clients did not join: {ready!r}")
-                    await setup(console, args)
-                    result = await measure(console, args)
+                    await setup(console, args, native)
+                    result = await measure(console, args, native)
                     if group.returncode is not None:
                         raise RuntimeError(f"Clients disconnected: {await group.stdout.read()!r}")
                     group.terminate()
@@ -325,18 +536,28 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, required=True)
     parser.add_argument("--neoforge", type=Path, required=True)
-    parser.add_argument("--players", type=int, default=16)
+    parser.add_argument("--players", type=int, help="default: 32 with --factory, otherwise 16")
     parser.add_argument("--groups", type=int, default=1, help="player groups spaced 256 blocks apart")
     parser.add_argument("--ticks", type=int, default=10000)
     parser.add_argument("--sprints", type=int, default=3)
     parser.add_argument("--runs", type=int, default=2, help="pairs of fresh processes, alternating order")
     parser.add_argument("--use-item", help="exercise an XP storage item with 100 XP per player")
+    parser.add_argument("--factory", type=Path, metavar="PATH",
+                        help="normal-world JSON: chains (1–16), setup (relative setblock/fill commands), "
+                             "output (relative container position), expect (final block predicate)")
     parser.add_argument("--machine", help="block with initial NBT for each sprint")
     parser.add_argument("--feeder", help="hopper with its input inventory")
     parser.add_argument("--expect-machine", help="block predicate matching the completed output")
     parser.add_argument("--meter", help="numeric block data path measuring work during live ticks")
     parser.add_argument("--per-tick", type=int, help="expected signed change of that value per tick")
     args = parser.parse_args()
+    if args.players is None:
+        args.players = 32 if args.factory else 16
+    if args.factory:
+        try:
+            args.factory = factory_config(args.factory)
+        except (ValueError, OSError) as error:
+            parser.error(f"Invalid --factory: {error}")
     args.dist = args.dist.resolve()
     args.neoforge = args.neoforge.resolve()
     if digest(args.dist / "run.py") != digest(Path(__file__).with_name("run.py")):
@@ -349,6 +570,8 @@ async def main():
         parser.error("Expected a namespaced item ID")
     machine = (args.machine, args.feeder, args.expect_machine)
     if any(value is not None for value in (*machine, args.meter, args.per_tick)):
+        if args.factory:
+            parser.error("Choose either --factory or the single-machine options")
         if not all(value and value.isprintable() for value in machine) or not args.per_tick or not (
                 args.meter and re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*", args.meter)):
             parser.error("Supply --machine, --feeder, --expect-machine, --meter and nonzero --per-tick together")
@@ -364,6 +587,12 @@ async def main():
             result = await trial(args, name == "native")
             results[name].append(result)
             print(json.dumps(result), flush=True, file=sys.stderr)
+            if args.factory:
+                expected = results["stock"][0]["sprints"][0]["production"]
+                batches = [row["production"] for row in result["sprints"]]
+                batches.append(result["live_batch_production"])
+                if any(quantity != expected for quantity in batches):
+                    raise RuntimeError(f"Expected {expected} items per factory batch, got {batches}")
     medians = {}
     for name, trials in results.items():
         samples = [sample for trial in trials for sample in trial["sprints"]]
