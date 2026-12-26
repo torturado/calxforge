@@ -1,0 +1,238 @@
+module regions
+
+import server.log.{Entry}
+import std.bytes.{i32_be}
+import std.fs.{FsError}
+import storage.region.{External, RegionFile, Stored}
+import world.pos.{ChunkPos}
+
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
+// Each Java Regions instance serializes calls on one region. The transfer owns
+// the bytes until Java copies a read or hands a completed write to Calcite.
+struct RegionHandle {
+    file: RegionFile
+    sync: bool
+    path: String
+    dir: String
+    broken: bool = false
+    transfer: List<u8>? = none
+}
+
+// The caller supplies 256 bytes, used for two machine words on a successful
+// read (address and length), or a NUL-terminated diagnostic on failure.
+fn failed(out: usize, reason: String) -> i32 {
+    let n = reason.len().min(255usize)
+    unsafe {
+        _ = memcpy(out.to_ptr<u8>(), reason.as_ptr(), n)
+        out.to_ptr<u8>().add(n).write(0)
+    }
+    return -1
+}
+
+fn report(lines: List<Entry>) {
+    for line in lines {
+        eprintln("[Calcite/regions] {line.message}")
+    }
+}
+
+fn path_string(address: usize, length: usize) -> String? {
+    var bytes = List<u8>()
+    bytes.reserve(length)
+    unsafe {
+        _ = memcpy(bytes.as_mut_ptr(), address.to_ptr<u8>(), length)
+        bytes.set_len(length)
+    }
+    return String.from_utf8(bytes)
+}
+
+@export_c("regions_open")
+fn open(path: usize, path_len: usize, dir: usize, dir_len: usize, sync: i32, out: usize) -> usize {
+    let name = path_string(path, path_len) else return 0
+    let folder = path_string(dir, dir_len) else return 0
+    var lines = List<Entry>()
+    let file = match RegionFile.open(name, folder, mut lines) {
+        ok(f) => f,
+        err(e) => {
+            _ = failed(out, "{e}")
+            return 0
+        },
+    }
+    report(lines)
+    let region = RegionHandle { file: file, path: name, dir: folder, sync: sync != 0 }
+    return unsafe { Box(region).into_ptr().addr() }
+}
+
+@export_c("regions_has", on_panic: -3)
+fn has(handle: *u8, x: i32, z: i32, verify: i32) -> i32 {
+    let region = unsafe { handle.cast<RegionHandle>().to_box() }
+    let pos = ChunkPos { x: x, z: z }
+    let present = not region.value.broken and (if verify == 0 {
+        region.value.file.has_chunk(pos)
+    } else {
+        region.value.file.does_chunk_exist(pos)
+    })
+    unsafe { _ = region.into_ptr() }
+    return if present { 1 } else { 0 }
+}
+
+// Minecraft reports malformed records and returns a missing stream. An I/O
+// failure instead propagates to the caller as IOException.
+fn malformed(out: usize, reason: String) -> i32 {
+    _ = failed(out, reason)
+    return -4
+}
+
+// Keep Minecraft's streaming RegionFileVersion codecs, including modded ones.
+// Only expose the declared payload, never the trailing padding in a sector.
+fn payload(region: mut RegionHandle, stored: own Stored, out: usize) -> i32 {
+    if stored.sectors.len() < 5 { return malformed(out, String("truncated chunk header")) }
+    let declared = i32_be(stored.sectors, 0)
+    if declared == 0 { return malformed(out, String("missing chunk stream")) }
+    let id = stored.sectors[4]
+    var start = 0usize
+    var length = 0usize
+    let external = stored.external
+    match external {
+        External.Missing(path) => return malformed(out, "missing external stream {path}"),
+        External.Bytes(bytes) => {
+            if declared != 1 { eprintln("[Calcite/regions] Chunk has both internal and external streams") }
+            length = bytes.len()
+            region.transfer = some(bytes)
+        },
+        External.None => {
+            if declared < 0 { return malformed(out, String("negative chunk length")) }
+            start = 5
+            length = usize.wrap(declared - 1)
+            if length > stored.sectors.len() - start {
+                return malformed(out, String("truncated chunk stream"))
+            }
+            region.transfer = some(stored.sectors)
+        },
+    }
+    if let data = region.transfer {
+        unsafe {
+            let result = out.to_ptr<usize>()
+            result.write(data.as_ptr().add(start).addr())
+            result.add(1).write(length)
+        }
+    }
+    return i32(id & 127)
+}
+
+@export_c("regions_read", on_panic: -3)
+fn read(handle: *u8, x: i32, z: i32, out: usize) -> i32 {
+    var region = unsafe { handle.cast<RegionHandle>().to_box() }
+    if region.value.broken {
+        unsafe { _ = region.into_ptr() }
+        return failed(out, String("region unavailable after write failure"))
+    }
+    let result = match region.value.file.read_stored(ChunkPos { x: x, z: z }) {
+        ok(some(stored)) => payload(mut region.value, stored, out),
+        ok(none) => -2,
+        err(e) => failed(out, e.message),
+    }
+    unsafe { _ = region.into_ptr() }
+    return result
+}
+
+@export_c("regions_release", on_panic: -3)
+fn release(handle: *u8) -> i32 {
+    var region = unsafe { handle.cast<RegionHandle>().to_box() }
+    region.value.transfer = none
+    unsafe { _ = region.into_ptr() }
+    return 0
+}
+
+@export_c("regions_prepare")
+fn prepare(handle: *u8, length: usize) -> *u8 {
+    var region = unsafe { handle.cast<RegionHandle>().to_box() }
+    var bytes = List<u8>()
+    bytes.reserve(length)
+    unsafe {
+        bytes.set_len(length)
+        let dest = bytes.as_mut_ptr()
+        region.value.transfer = some(bytes)
+        _ = region.into_ptr()
+        return dest
+    }
+}
+
+// A failed write can leave tentative sector offsets in memory. Discard
+// that header before any subsequent write, as RegionStorage.gave_up does.
+fn recover(region: mut RegionHandle, lines: mut List<Entry>) {
+    if not region.sync and region.file.is_late() {
+        match region.file.sync() {
+            ok => {},
+            err(e) => {
+                lines.push(Entry.error("Failed to sync {region.path}: {e}"))
+                region.broken = true
+            },
+        }
+    }
+    region.file.let_go()
+    if region.broken { return }
+    match RegionFile.open(region.path, region.dir, mut lines) {
+        ok(file) => region.file = file,
+        err(e) => {
+            lines.push(Entry.error("Failed to reopen {region.path}: {e}"))
+            region.broken = true
+        },
+    }
+}
+
+fn commit(region: mut RegionHandle, pos: ChunkPos, now: i32, length: usize, lines: mut List<Entry>) ! FsError {
+    let sync = region.sync
+    if length == 0 {
+        try region.file.clear(pos, now, sync)
+    } else {
+        let bytes = region.transfer.take() else fail FsError.BadPath
+        if bytes.len() != length { fail FsError.BadPath }
+        try region.file.write_owned([(pos, bytes)], now, sync, mut lines)
+    }
+}
+
+@export_c("regions_write", on_panic: -3)
+fn write(handle: *u8, x: i32, z: i32, now: i32, length: usize, out: usize) -> i32 {
+    var region = unsafe { handle.cast<RegionHandle>().to_box() }
+    var lines = List<Entry>()
+    let status = if region.value.broken {
+        failed(out, String("region unavailable after write failure"))
+    } else {
+        match commit(mut region.value, ChunkPos { x: x, z: z }, now, length, mut lines) {
+            ok => 0,
+            err(e) => {
+                recover(mut region.value, mut lines)
+                failed(out, "{e}")
+            },
+        }
+    }
+    unsafe { _ = region.into_ptr() }
+    report(lines)
+    return status
+}
+
+@export_c("regions_flush", on_panic: -3)
+fn flush(handle: *u8, out: usize) -> i32 {
+    var region = unsafe { handle.cast<RegionHandle>().to_box() }
+    let status = if region.value.broken {
+        failed(out, String("region unavailable after write failure"))
+    } else {
+        match region.value.file.sync() {
+            ok => 0,
+            err(e) => failed(out, "{e}"),
+        }
+    }
+    unsafe { _ = region.into_ptr() }
+    return status
+}
+
+@export_c("regions_close", on_panic: -3)
+fn close(handle: *u8, out: usize) -> i32 {
+    var region = unsafe { handle.cast<RegionHandle>().to_box() }
+    if region.value.broken { return failed(out, String("region unavailable after write failure")) }
+    return match region.value.file.close() {
+        ok => 0,
+        err(e) => failed(out, "{e}"),
+    }
+}

@@ -1,0 +1,42 @@
+module spatial
+
+import world.collision.{Aabb}
+
+// Each section tracks its enclosing box and a 16x16 horizontal footprint.
+// Fold world columns modulo 16 instead of clipping to the section: a box
+// extending into a neighbouring section can only add false positives.
+@export_c("calcite_spatial_build")
+fn build(boxes: *f64, count: i32, rows: *u32) -> i32 {
+    if count <= 0 { return 0 }
+    unsafe {
+        var bounds = Aabb.of(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        for i in 0..usize.wrap(count) {
+            let p = boxes.add(i * 6)
+            let b = Aabb.of(p.read(), p.add(1).read(), p.add(2).read(),
+                            p.add(3).read(), p.add(4).read(), p.add(5).read())
+            if i == 0 { bounds = b } else { bounds = bounds.minmax(b) }
+            // Include the far face for zero-width boxes. After 16 cells
+            // every bit on the axis is set, even for very large entities.
+            let x0 = i64(i32.saturate(b.min_x.floor()))
+            let z0 = i64(i32.saturate(b.min_z.floor()))
+            let x1 = i64(i32.saturate(b.max_x.floor())).min(x0 + 15)
+            let z1 = i64(i32.saturate(b.max_z.floor())).min(z0 + 15)
+            var mask = 0u32
+            for x in x0..(x1 + 1) {
+                mask = mask | (1u32 << u32.wrap(x & 15))
+            }
+            for z in z0..(z1 + 1) {
+                let row = rows.add(usize.wrap(z & 15))
+                row.write(row.read() | mask)
+            }
+        }
+        // The JVM owns both buffers. Return the union in the first slot.
+        boxes.write(bounds.min_x)
+        boxes.add(1).write(bounds.min_y)
+        boxes.add(2).write(bounds.min_z)
+        boxes.add(3).write(bounds.max_x)
+        boxes.add(4).write(bounds.max_y)
+        boxes.add(5).write(bounds.max_z)
+    }
+    return 1
+}

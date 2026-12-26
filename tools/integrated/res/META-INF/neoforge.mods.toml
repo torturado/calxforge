@@ -1,0 +1,11 @@
+modLoader = "javafml"
+loaderVersion = "*"
+license = "MIT"
+
+[[mods]]
+modId = "calxforge"
+version = "1.0.0"
+displayName = "Calcite Integrated Server"
+
+[[mixins]]
+config = "calxforge.mixins.json"
