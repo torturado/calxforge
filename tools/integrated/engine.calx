@@ -1,0 +1,44 @@
+/// Calcite's packet codec and game tick gate for the in-process Java runtime.
+module engine
+
+import protocol.compression.{MAX_UNCOMPRESSED, compress, decompress}
+import protocol.frame.{MAX_FRAME}
+import server.tick_rate.{TickRate}
+
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
+// The caller owns both buffers for the duration of this call. No JVM object
+// or address survives it, including on Netty worker threads.
+@export_c("calcite_packet")
+fn packet(source: *const u8, length: i32, target: *u8, capacity: i32, threshold: i32, inbound: i32) -> i32 {
+    if length <= 0 or capacity <= 0 or threshold < 0 { return -1 }
+    let size = usize.wrap(length)
+    if size > (if inbound != 0 { MAX_FRAME } else { MAX_UNCOMPRESSED }) { return -1 }
+    var input = List<u8>()
+    input.reserve(size)
+    unsafe {
+        _ = memcpy(input.as_mut_ptr(), source, size)
+        input.set_len(size)
+    }
+    var output = List<u8>()
+    if inbound != 0 {
+        let ok(decoded) = decompress(input, threshold) else return -1
+        output = decoded
+    } else {
+        let ok(encoded) = compress(input, threshold) else return -1
+        output = encoded
+    }
+    if output.is_empty() or output.len() > usize.wrap(capacity) { return -1 }
+    unsafe { _ = memcpy(target, output.as_ptr(), output.len()) }
+    return i32.wrap(output.len())
+}
+
+// Return the updated step counter and the run flag in bit 32. Always take
+// the current values from the transformed tick manager so mod changes apply.
+@export_c("calcite_tick", on_panic: -1)
+fn tick(frozen: i32, remaining: i32) -> i64 {
+    var rate = TickRate { frozen: frozen != 0, to_run: remaining }
+    rate.tick()
+    let flag = if rate.runs { 1i64 << 32 } else { 0i64 }
+    return flag | i64(u32.wrap(rate.to_run))
+}

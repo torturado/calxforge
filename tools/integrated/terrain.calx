@@ -1,0 +1,35 @@
+module terrain
+
+import worldgen.noise_simd.{perlin_vol_2d, perlin_vol_3d}
+
+// The same unmasked kernels as Lattice.perlin_volume. NoiseStack has already
+// applied the layer frequency to both scales and the layer weight to amplitude.
+@export_c("calcite_perlin_volume")
+fn add_volume(
+    perms: *const u8, buffer: *f32,
+    lx: f64, ly: f64, lz: f64,
+    xz_scale: f64, y_scale: f64, amplitude: f32, fudge: f64,
+    min_x: i32, min_y: i32, min_z: i32,
+    step_x: i32, step_y: i32, step_z: i32,
+    nx: i32, ny: i32, nz: i32
+) -> i32 {
+    let smeared = if fudge > 0.0 { 1 } else { 0 }
+    let unused_mask: [u8; 1] = [0u8]
+    unsafe {
+        if ny == 1 or (y_scale == 0.0 and smeared == 0) {
+            perlin_vol_2d(
+                perms, lx, ly, lz, amplitude, 1.0, xz_scale, y_scale,
+                0, smeared, fudge, min_x, min_y, min_z, step_x, step_z,
+                nx, ny, nz, buffer, unused_mask.as_ptr(), 0
+            )
+        } else {
+            perlin_vol_3d(
+                perms, lx, ly, lz, amplitude, 1.0, xz_scale, y_scale,
+                0, smeared, fudge, min_x, min_y, min_z, step_x, step_y, step_z,
+                nx, ny, nz, buffer, unused_mask.as_ptr(), 0
+            )
+        }
+    }
+    // Calx returns zero if a panic interrupts the export.
+    return 1
+}

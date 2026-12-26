@@ -1,0 +1,17 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.calcite.integrated.mixin",
+  "server": [
+    "ServerLoopMixin",
+    "TickRateMixin",
+    "PacketEncoderMixin",
+    "PacketDecoderMixin",
+    "RegionFileMixin",
+    "SpatialEntityMixin",
+    "SpatialSectionMixin",
+    "TerrainPerlinMixin",
+    "TerrainSmearedPerlinMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

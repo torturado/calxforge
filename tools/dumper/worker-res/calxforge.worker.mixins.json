@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.calcite.dumper.worker",
+  "server": [
+    "BlockLevelMixin",
+    "FeatureSectionMixin",
+    "MachineServerLevelMixin",
+    "MenuPlayerMixin",
+    "WorkerEntityMixin",
+    "WorkerManagementMixin",
+    "WorkerServerMixin",
+    "WorkerTicketMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

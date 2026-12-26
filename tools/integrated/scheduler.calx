@@ -1,0 +1,35 @@
+/// The in-process variant of Calcite's server loop. The Java platform owns
+/// the monotonic time origin, task pump and Mixin-transformed simulation.
+module scheduler
+
+import server.log.{OverloadTracker}
+
+@export_c("calcite_run", on_panic: -1)
+fn run(first: i64, clock_fn: *u8, plan_fn: *u8, tick_fn: *u8) -> i64 {
+    let clock = unsafe { clock_fn.to_fn<extern "C" fn() -> i64>() }
+    let plan = unsafe { plan_fn.to_fn<extern "C" fn() -> i64>() }
+    let tick = unsafe { tick_fn.to_fn<extern "C" fn(i64, i64, i64) -> i32>() }
+    // Util.getNanos has an arbitrary signed origin. Only use elapsed time in
+    // Calcite, then translate back to Minecraft's clock for the task pump.
+    var next = 0u64
+    var overload = OverloadTracker.new(next)
+    var ticks = 0i64
+    loop {
+        let duration = unsafe { plan() }
+        if duration < 0 { return ticks }
+        let now = u64.wrap((unsafe { clock() } - first).max(0))
+        let step = u64.wrap(duration)
+        var skipped = 0i64
+        if step == 0 {
+            next = now
+            overload.reset(next, now)
+        } else if let warning = overload.check(now, mut next, step) {
+            skipped = i64.wrap(warning.skipped_ticks)
+        }
+        next += step
+        let result = unsafe { tick(first + i64.wrap(next), duration, skipped) }
+        if result == 0 { return ticks }
+        overload.tick_done(u64.wrap((unsafe { clock() } - first).max(0)), next)
+        ticks += 1
+    }
+}

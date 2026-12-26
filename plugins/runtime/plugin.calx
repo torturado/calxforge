@@ -1,0 +1,21 @@
+module plugin
+
+import calcite.{GlobalCtx}
+import common.{register_definitions}
+import gen.tables.{DEFINITIONS}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    var bytes = List<u8>()
+    bytes.reserve(DEFINITIONS.len())
+    for b in DEFINITIONS { bytes.push(b) }
+    if let err(e) = register_definitions(GlobalCtx { token: token }, bytes) {
+        return e.code
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_token: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
+    return 0
+}

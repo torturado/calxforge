@@ -4,7 +4,7 @@
  module server.network
 
  import server.address_limit.{LatelyNamed, is_public}
-+import server.neoforge.{NeoForgeData, config_register_bytes, frozen_mapping, initial_register_bytes}
++import server.neoforge.{NeoForgeData, frozen_mapping}
  import server.profile_cache.{ProfileCache}
  import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
  import auth.services.{Asked, JoinCheck, KeySet, Looked, Services, named_answer, profile_answer}
@@ -41,15 +41,16 @@
          Task.Plugins => String("calcite:plugins"),
          Task.CodeOfConduct => String("server_code_of_conduct"),
          Task.ResourcePack => String("server_resource_pack"),
-@@ -1002,6 +1009,7 @@
+@@ -1002,6 +1009,8 @@
      grant_sequences: Box<Map<String, i64>>? = none
      registry_configuring: bool = false
      registry_join_waiting: bool = false
 +    neoforge_stage: u8 = 0
++    neoforge_query: List<u8> = []
      pending_plugin_pack: PluginPackUpdate? = none
      debug_info: ClientDebugInfo = ClientDebugInfo()
      // In play: the player in the world.
-@@ -10435,6 +10443,7 @@
+@@ -10435,6 +10444,7 @@
      // Plugins' handshake interceptions, configuration tasks and custom payload channels, none
      // till the plugin loader sets them (CAL-1565).
      net_hooks: NetHooks = NetHooks()
@@ -57,7 +58,7 @@
      // The next packet `send_bytes` queues is one a plugin built, which no interception sees
      // (CAL-2072).
      plugin_bytes: bool = false
-@@ -36998,28 +37007,58 @@
+@@ -36998,28 +37008,56 @@
          }
      }
 
@@ -76,11 +77,8 @@
 +    }
 +
 +    fn install_neoforge_remaps(self, con: mut Connection) -> bool {
-+        for ch in self.neoforge.play_channels {
-+            con.hooks.client_channels.insert(ch.copy())
-+        }
-+        // live_custom is bound only inside a plugin call. Configuration runs outside it.
-+        let dr = self.driver.value else return false
++        // A server without native plugins has no plugin registries to remap.
++        let dr = self.driver.value else return true
 +        let custom = dr.host.bindings.custom.copy()
 +        for registry in 0..26u32 {
 +            if custom.value.custom_count(registry) == 0 { continue }
@@ -107,6 +105,7 @@
 -        }
 -        con.tasks = [Task.SynchronizeRegistries]
 +        con.hooks.neoforge_client = false
++        con.neoforge_query.clear()
 +        con.neoforge_stage = 0
 +        let nf = self.neoforge.ensure_loaded()
 +        if not nf {
@@ -128,13 +127,14 @@
              if self.net_hooks.has_tasks() {
                  con.tasks.push(Task.Plugins)
              }
-@@ -37046,9 +37085,23 @@
+@@ -37046,9 +37084,24 @@
          let task = con.tasks.remove(0)
          con.task = some(task)
          match task {
 +            Task.NeoForgeInit => {
 +                con.neoforge_stage = 0
-+                self.send_nf_payload(mut con, "minecraft", "register", initial_register_bytes())
++                let initial = self.neoforge.initial_register.copy()
++                self.send_nf_payload(mut con, "minecraft", "register", initial)
 +                self.send_nf_payload(mut con, "neoforge", "register", [0u8])
 +                self.send(mut con, ClientboundPing { token: 0 }, State.Configuration)
 +            },
@@ -152,7 +152,7 @@
              },
              Task.Plugins => {
                  let now_ms = millis(self.handed_at)
-@@ -37452,13 +37505,95 @@
+@@ -37452,13 +37505,104 @@
              // Plugin channels go to the plugins that registered them; pongs and custom click
              // actions are for plugins, so far.
              ConfigurationIn.CustomPayload(c) => {
@@ -160,7 +160,8 @@
 +                    let ns = c.channel.namespace.copy()
 +                    let path = c.channel.path.copy()
 +                    if is(con.task, Task.NeoForgeInit) {
-+                        if ns == "neoforge" and path == "register" {
++                        if ns == "neoforge" and path == "register" and con.neoforge_stage == 0 {
++                            con.neoforge_query = c.payload.copy()
 +                            con.hooks.neoforge_client = true
 +                            return true
 +                        }
@@ -194,7 +195,8 @@
 +                        }
 +                        if ns == "neoforge" and path == "extensible_enum_ack" and con.neoforge_stage == 13 {
 +                            con.neoforge_stage = 14
-+                            self.send_nf_payload(mut con, "neoforge", "feature_flags", [0u8])
++                            let flags = self.neoforge.feature_flags.copy()
++                            self.send_nf_payload(mut con, "neoforge", "feature_flags", flags)
 +                            return true
 +                        }
 +                        if ns == "neoforge" and path == "feature_flags_ack" and con.neoforge_stage == 14 {
@@ -226,9 +228,16 @@
 +                        _ = self.finish_task(mut con, Task.NeoForgeInit)
 +                        return true
 +                    }
-+                    let nf_net = self.neoforge.neoforge_network.copy()
-+                    self.send_nf_payload(mut con, "neoforge", "network", nf_net)
-+                    self.send_nf_payload(mut con, "minecraft", "register", config_register_bytes())
++                    let setup = self.neoforge.negotiate(con.neoforge_query) else {
++                        self.disconnect(mut con, Component.literal("Incompatible NeoForge channels"))
++                        return false
++                    }
++                    con.neoforge_query.clear()
++                    for ch in setup.play {
++                        con.hooks.client_channels.insert(ch.copy())
++                    }
++                    self.send_nf_payload(mut con, "neoforge", "network", setup.network.copy())
++                    self.send_nf_payload(mut con, "minecraft", "register", setup.register.copy())
 +                    self.send_opening(mut con)
 +                    if self.net_hooks.active() {
 +                        self.net_hooks.begin_configuration(mut con.hooks)
@@ -249,7 +258,7 @@
              ConfigurationIn.CustomClickAction(_) => return true,
              ConfigurationIn.KeepAlive(k) => return self.answer_keep_alive(mut con, k, now),
              ConfigurationIn.AcceptCodeOfConduct(_) => {
-@@ -184429,8 +184564,25 @@
+@@ -184429,8 +184573,25 @@
          return STATUS_OK
      }
 
@@ -275,7 +284,7 @@
          let id = live_inventory_slot(slot) else return STATUS_BAD_ARGUMENT
          var given: Tag? = none
          if let held = self.connections[p] {
-@@ -184441,11 +184593,16 @@
+@@ -184441,11 +184602,16 @@
 
      fn on_live_player_stack_set(mut self, player: AbiHandle, slot: u32, stack: List<u8>) -> i32 {
          let p = self.plugin_slot(player.raw) else return STATUS_STALE_HANDLE
@@ -295,38 +304,161 @@
                  if not items.fits_in_save(s, PLAYER_STACK_DEPTH) { return STATUS_BAD_ARGUMENT }
 --- /dev/null
 +++ b/src/server/neoforge.calx
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,208 @@
 +/// NeoForge 26.4.1 Configuration handshake and registry sync support for Calcite.
 +module server.neoforge
 +
 +import plugin.registries.{PluginRegistries, registry_name}
-+import protocol.wire.{Reader}
++import protocol.wire.{MAX_STRING, Reader, Writer, read_identifier}
 +import std.bytes.{put_u32_le}
 +import std.fs.{exists, read, read_text}
 +
++// ConnectionProtocol ordinals and ModdedNetworkQueryPayload.STREAM_CODEC in 26.4.1.
++const CONFIGURATION: i32 = 4
++const PLAY: i32 = 1
++
++struct Channel {
++    version: String
++    flow: i32
++    optional: bool
++}
++
++struct Channels {
++    configuration: Map<String, Channel> = Map<String, Channel>()
++    play: Map<String, Channel> = Map<String, Channel>()
++}
++
++fn read_channels(bytes: own List<u8>) -> Channels? {
++    var reader = Reader.new(bytes)
++    let ok(protocols) = reader.varint() else return none
++    if protocols != 2 { return none }
++    var result = Channels()
++    var previous = -1
++    for _ in 0..protocols {
++        let ok(protocol) = reader.varint() else return none
++        if protocol == previous or (protocol != CONFIGURATION and protocol != PLAY) { return none }
++        previous = protocol
++        let limit = reader.left()
++        let ok(count) = reader.count(limit) else return none
++        var entries = Map<String, Channel>()
++        for _ in 0..count {
++            let ok(id) = read_identifier(mut reader, MAX_STRING) else return none
++            let key = id.to_string()
++            if entries.contains(key) { return none }
++            let ok(version) = reader.string(MAX_STRING) else return none
++            let ok(directional) = reader.bool() else return none
++            var flow = -1
++            if directional {
++                let ok(direction) = reader.varint() else return none
++                if direction != 0 and direction != 1 { return none }
++                flow = direction
++            }
++            let ok(optional) = reader.bool() else return none
++            entries.insert(key, Channel { version: version, flow: flow, optional: optional })
++        }
++        if protocol == CONFIGURATION {
++            result.configuration = entries
++        } else {
++            result.play = entries
++        }
++    }
++    if reader.left() != 0 { return none }
++    return some(result)
++}
++
++// NetworkComponentNegotiator permits absent optional channels on either side.
++// Shared channels must agree on direction and version, even when optional.
++fn agree(server: Map<String, Channel>, client: Map<String, Channel>) -> List<String>? {
++    var matched = List<String>()
++    for (id, local) in server {
++        if let remote = client.find(id) {
++            if local.version != remote.version or local.flow != remote.flow { return none }
++            matched.push(id.copy())
++        } else if not local.optional {
++            return none
++        }
++    }
++    for (id, remote) in client {
++        if not remote.optional and not server.contains(id) { return none }
++    }
++    return some(matched)
++}
++
++fn write_channels(out: mut Writer, protocol: i32, channels: Map<String, Channel>, ids: List<String>) {
++    out.varint(protocol)
++    out.count(ids.len())
++    for id in ids {
++        // NetworkPayloadSetup maps each identifier to a NetworkChannel (id, version).
++        out.string(id, MAX_STRING)
++        out.string(id, MAX_STRING)
++        out.string(channels[id].version, MAX_STRING)
++    }
++}
++
++pub struct Negotiated {
++    pub network: List<u8>
++    pub register: List<u8>
++    pub play: List<String>
++}
++
++fn read_packets(name: String) -> List<List<u8>>? {
++    let ok(data) = read("neoforge-data/{name}.bin") else return none
++    var reader = Reader.new(data)
++    let limit = reader.left()
++    let ok(count) = reader.count(limit) else return none
++    var packets = List<List<u8>>()
++    for _ in 0..count {
++        let ok(bytes) = reader.byte_array_in_left() else return none
++        packets.push(bytes)
++    }
++    if reader.left() != 0 { return none }
++    return some(packets)
++}
++
 +pub struct NeoForgeData {
++    pub dynamic_registries: List<List<u8>> = []
 +    pub loaded: bool = false
 +    pub active: bool = false
-+    pub neoforge_network: List<u8> = []
++    channels: Channels = Channels()
++    pub initial_register: List<u8> = []
++    pub feature_flags: List<u8> = []
 +    pub c_register: List<u8> = []
 +    pub frozen_start: List<u8> = []
 +    pub frozen: List<List<u8>> = []
 +    pub configs: List<List<u8>> = []
 +    pub known_data_maps: List<u8> = []
 +    pub extensible_enums: List<u8> = []
-+    pub play_channels: List<String> = []
 +}
 +
 +impl NeoForgeData {
++    pub fn negotiate(self, query: List<u8>) -> Negotiated? {
++        let client = read_channels(query.copy()) else return none
++        let config = agree(self.channels.configuration, client.configuration) else return none
++        let play = agree(self.channels.play, client.play) else return none
++        var network = Writer.new()
++        network.varint(2)
++        write_channels(mut network, CONFIGURATION, self.channels.configuration, config)
++        write_channels(mut network, PLAY, self.channels.play, play)
++        var register = Writer.on(self.initial_register.copy())
++        for id in config {
++            register.raw(id.to_bytes())
++            register.u8(0)
++        }
++        return some(Negotiated { network: network.into_bytes(), register: register.into_bytes(), play: play })
++    }
++
 +    pub fn ensure_loaded(mut self) -> bool {
 +        if self.loaded {
 +            return self.active
 +        }
 +        self.loaded = true
-+        if not exists(String("neoforge-data/neoforge_network.bin")) {
++        if not exists(String("neoforge-data/server_channels.bin")) {
 +            return false
 +        }
-+        let ok(net) = read(String("neoforge-data/neoforge_network.bin")) else return false
++        let ok(net) = read(String("neoforge-data/server_channels.bin")) else return false
++        let channels = read_channels(net) else return false
++        let ok(initial) = read(String("neoforge-data/initial_register.bin")) else return false
++        let ok(flags) = read(String("neoforge-data/feature_flags.bin")) else return false
 +        let ok(creg) = read(String("neoforge-data/c_register.bin")) else return false
 +        let ok(fstart) = read(String("neoforge-data/frozen_registry_sync_start.bin")) else return false
 +        let ok(dm) = read(String("neoforge-data/known_registry_data_maps.bin")) else return false
@@ -342,42 +474,21 @@
 +            let ok(bytes) = read("neoforge-data/frozen_registries/{trimmed}") else return false
 +            frozen.push(bytes)
 +        }
-+        var configs = List<List<u8>>()
-+        for name in ["cfg_neoforge-synced.toml.bin", "cfg_securitycraft-synced.toml.bin", "cfg_gravestone-synced.toml.bin"] {
-+            if let ok(bytes) = read("neoforge-data/{name}") {
-+                configs.push(bytes)
-+            }
-+        }
-+        var play_channels = List<String>()
-+        if let ok(some(ch_text)) = read_text(String("neoforge-data/play_channels.txt")) {
-+            for line in ch_text.split("\n") {
-+                let trimmed = line.trim()
-+                if not trimmed.is_empty() {
-+                    play_channels.push(trimmed.copy())
-+                }
-+            }
-+        }
-+        self.neoforge_network = net
++        let configs = read_packets("configs") else return false
++        let dynamic = read_packets("dynamic_registries") else return false
++        self.dynamic_registries = dynamic
++        self.channels = channels
++        self.initial_register = initial
++        self.feature_flags = flags
 +        self.c_register = creg
 +        self.frozen_start = fstart
 +        self.frozen = frozen
 +        self.configs = configs
 +        self.known_data_maps = dm
 +        self.extensible_enums = en
-+        self.play_channels = play_channels
 +        self.active = true
 +        return true
 +    }
-+}
-+
-+pub fn initial_register_bytes() -> List<u8> {
-+    let s = String("minecraft:register\0minecraft:unregister\0neoforge:register\0neoforge:network\0neoforge:modded_network_setup_failed\0c:version\0c:register\0")
-+    return s.to_bytes()
-+}
-+
-+pub fn config_register_bytes() -> List<u8> {
-+    let s = String("minecraft:register\0minecraft:unregister\0neoforge:register\0neoforge:network\0neoforge:modded_network_setup_failed\0c:version\0c:register\0neoforge:split\0neoforge:known_registry_data_maps\0neoforge:extensible_enum_data\0neoforge:frozen_registry_sync_start\0neoforge:feature_flags\0neoforge:feature_flags_ack\0neoforge:frozen_registry_sync_completed\0neoforge:frozen_registry\0neoforge:known_registry_data_maps_reply\0neoforge:extensible_enum_ack\0neoforge:config_file\0")
-+    return s.to_bytes()
 +}
 +
 +/// Numeric IDs in a frozen registry need not follow Calcite plugin load order.
