@@ -1,5 +1,7 @@
 package com.calcite.dumper;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import io.netty.buffer.Unpooled;
 import net.minecraft.core.*;
 import net.minecraft.core.component.DataComponents;
@@ -13,6 +15,7 @@ import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.server.ServerStartedEvent;
@@ -21,7 +24,6 @@ import net.neoforged.neoforge.registries.RegistryManager;
 import net.neoforged.neoforge.registries.RegistrySnapshot;
 import java.io.*;
 import java.lang.reflect.*;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 
@@ -31,47 +33,37 @@ public class DumperMod {
         NeoForge.EVENT_BUS.addListener(this::onServerStarted);
     }
 
-    private static String js(Object o) {
-        if (o == null) return "null";
-        if (o instanceof Boolean || o instanceof Number) return o.toString();
-        if (o instanceof String s) {
-            StringBuilder sb = new StringBuilder("\"");
-            for (int i = 0; i < s.length(); i++) {
-                char c = s.charAt(i);
-                if (c == '\\') sb.append("\\\\");
-                else if (c == '"') sb.append("\\\"");
-                else if (c == '\n') sb.append("\\n");
-                else if (c == '\r') sb.append("\\r");
-                else if (c == '\t') sb.append("\\t");
-                else sb.append(c);
+    private record Dependency(String id, String versionRange, String type, String side, String ordering) {}
+    private record LoadedMod(String version, List<String> source, List<Dependency> dependencies) {}
+
+    private static void exportMods(Path outDir) throws IOException {
+        var mods = new TreeMap<String, LoadedMod>();
+        for (var mod : ModList.get().getMods()) {
+            if (mod.getModId().equals("cmkdumper")) continue;
+
+            // NeoForge can load a mod from a dependency nested inside another JAR.
+            var source = new ArrayList<String>();
+            var file = mod.getOwningFile().getFile();
+            while (file != null) {
+                source.addFirst(file.getFileName());
+                file = file.getDiscoveryAttributes().parent();
             }
-            return sb.append("\"").toString();
+            var dependencies = mod.getDependencies().stream().map(dep -> new Dependency(
+                    dep.getModId(), dep.getVersionRange().toString(), dep.getType().name(),
+                    dep.getSide().name(), dep.getOrdering().name()
+            )).toList();
+            mods.put(mod.getModId(), new LoadedMod(mod.getVersion().toString(), source, dependencies));
         }
-        if (o instanceof List<?> l) {
-            StringBuilder sb = new StringBuilder("[");
-            for (int i = 0; i < l.size(); i++) {
-                if (i > 0) sb.append(",");
-                sb.append(js(l.get(i)));
-            }
-            return sb.append("]").toString();
-        }
-        if (o instanceof Map<?, ?> m) {
-            StringBuilder sb = new StringBuilder("{");
-            boolean first = true;
-            for (var e : m.entrySet()) {
-                if (!first) sb.append(",");
-                first = false;
-                sb.append(js(String.valueOf(e.getKey()))).append(":").append(js(e.getValue()));
-            }
-            return sb.append("}").toString();
-        }
-        return js(o.toString());
+        var gson = new GsonBuilder().setPrettyPrinting().create();
+        Files.writeString(outDir.resolve("mods.json"), gson.toJson(mods) + "\n");
     }
 
     private void onServerStarted(ServerStartedEvent event) {
         try {
             Path outDir = Paths.get("../neoforge-data");
             Files.createDirectories(outDir);
+            exportMods(outDir);
+            if (Boolean.getBoolean("calxforge.inspect")) return;
             Map<String, Object> root = new LinkedHashMap<>();
 
             // 1. BlockEntityTypes
@@ -259,7 +251,7 @@ public class DumperMod {
 
             BlobDumper.export(event);
             RecipeDumper.export(event);
-            Files.writeString(outDir.resolve("dump.json"), js(root), StandardCharsets.UTF_8);
+            Files.writeString(outDir.resolve("dump.json"), new Gson().toJson(root));
             System.out.println("[CMK-DUMPER] WROTE DUMP SUCCESSFULLY! blocks=" + blocksArr.size() + " items=" + itemsArr.size() + " snaps=" + snaps.size());
         } catch (Throwable t) {
             throw new IllegalStateException("Could not export registries", t);

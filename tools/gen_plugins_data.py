@@ -258,13 +258,12 @@ def extract_advancements(jar_path, data_dir, namespace):
     return count
 
 
-MOD_JARS = {
-    "gravestone": "reference/mods/gravestone-neoforge-1.0.43+26.4.1.jar",
-    "constructionstick": "reference/mods/ConstructionSticks-26.4-6.0.0.jar",
-    "securitycraft": "reference/mods/[26.4.1] SecurityCraft v1.10.2.1-beta1.jar",
-}
-
-for ns, jar in MOD_JARS.items():
+mods = json.loads(Path("neoforge-data/mods.json").read_text())
+for ns in ("gravestone", "constructionstick", "securitycraft"):
+    source = mods[ns]["source"]
+    if len(source) != 1:
+        raise ValueError(f"Data extraction requires a top-level JAR for {ns}: {source}")
+    jar = Path("reference/mods") / source[0]
     pdir = f"plugins/{ns}"
     os.makedirs(f"{pdir}/gen", exist_ok=True)
     entries, blob = build_definitions_for_ns(ns)

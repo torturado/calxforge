@@ -41,6 +41,18 @@ Tested on Linux x86-64-v2 with JDK 25, Python 3, Bash, GNU coreutils, GNU findut
 
 The build starts a temporary NeoForge server on loopback with a fresh world and the five pinned mods. The exporter stops that server after reading its registries. Compilation then produces a standalone `dist/` directory with the patched Calcite server, five native plugins and matching network data. Move an existing `dist/` aside before rebuilding.
 
+## Inspect a NeoForge pack
+
+With JDK 25 and the NeoForge server from step 1, you can inspect a different set of mods before building. Use trusted JARs only. This command runs the JARs from the top level of `mods/` in a temporary NeoForge server with a fresh world and default configuration.
+
+```sh
+./build.sh --inspect /path/to/neoforge-server
+```
+
+NeoForge checks dependencies at startup. The command sends logs to stderr and prints JSON to stdout on success. Each loaded mod ID maps to its version, the chain of JAR filenames from outermost to innermost, and its declared dependencies. For example, `mezz_config` comes from a nested JAR in the standalone distribution. A missing required dependency fails inspection.
+
+The report describes what NeoForge loaded. Gameplay on Calcite still requires a compatible plugin. The regular build writes the same report for its five pinned mods and the platform to `dist/neoforge-data/mods.json`.
+
 ## Play locally
 
 Use a fresh build for the first run. If you agree to the Minecraft EULA, run the following commands from the repository root.
@@ -73,7 +85,8 @@ The [network patch](calcite.patch) negotiates NeoForge channels and translates r
 - [x] Connect NeoForge clients using Minecraft protocol 779
 - [x] Synchronize custom registries, blocks, items and recipes for the reference pack
 - [x] Verify gameplay and persistence across server restarts
-- [ ] Discover arbitrary JARs and resolve dependencies automatically
+- [x] Inspect installed server mods and check dependencies with NeoForge
+- [ ] Generate a playable pack for a new mod from its data and registries
 - [ ] Generalize data component codecs and network payload handling
 - [ ] Execute Java mod behavior through a shared compatibility runtime
 - [ ] Implement the NeoForge API surface and investigate Mixin support
