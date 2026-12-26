@@ -2,6 +2,8 @@ package com.calcite.dumper.worker;
 
 import com.calcite.dumper.BlockInteraction;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.block.Block;
@@ -20,6 +22,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(Level.class)
 abstract class BlockLevelMixin implements LevelAccessor {
+    @Override public Difficulty getDifficulty() {
+        var view = BlockInteraction.view((Level) (Object) this);
+        return view == null || view.region() == null ? LevelAccessor.super.getDifficulty() : view.region().difficulty;
+    }
+
     @Override public long getGameTime() {
         var view = BlockInteraction.view((Level) (Object) this);
         return view == null ? LevelAccessor.super.getGameTime() : view.gameTime();
@@ -54,6 +61,15 @@ abstract class BlockLevelMixin implements LevelAccessor {
         if (BlockInteraction.view((Level) (Object) this) == null) return;
         if (create) throw BlockInteraction.unsupported("Cannot create chunks in a native snapshot");
         ci.setReturnValue(null);
+    }
+
+    // EntityType.getYOffset reads collision shapes through this BlockGetter.
+    // Level.getBlockState below resolves those reads against the staged blocks.
+    @Inject(method = "getChunkForCollisions", at = @At("HEAD"), cancellable = true)
+    private void calxforge$collisionBlocks(int x, int z, CallbackInfoReturnable<BlockGetter> ci) {
+        var level = (Level) (Object) this;
+        var view = BlockInteraction.view(level);
+        if (view != null && view.region() != null && view.region().writable) ci.setReturnValue(level);
     }
 
     // CommonHooks.onPlaceItemIntoWorld fetches a chunk solely for markAndNotifyBlock

@@ -3,16 +3,18 @@ package com.calcite.dumper;
 import com.calcite.dumper.BlockInteraction.Snapshot;
 import com.calcite.dumper.BlockInteraction.View;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.BooleanSupplier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.DifficultyInstance;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -26,13 +28,20 @@ public final class InteractionRegion {
     private static final int MAX_CHANGES = 64;
 
     private final Map<BlockPos, Snapshot> blocks = new HashMap<>();
-    private final Set<Long> chunks = new HashSet<>();
     private final Map<BlockPos, Snapshot> originals = new LinkedHashMap<>();
+    private final Map<Long, Long> inhabitedTimes = new HashMap<>();
+    private final long overworldClock;
+    private final float moonBrightness;
+    public final Difficulty difficulty;
+    private Entity spawn;
     private UnsupportedOperationException failure;
     public final boolean writable;
 
-    private InteractionRegion(boolean writable) {
+    private InteractionRegion(boolean writable, Difficulty difficulty, long overworldClock, float moonBrightness) {
         this.writable = writable;
+        this.difficulty = difficulty;
+        this.overworldClock = overworldClock;
+        this.moonBrightness = moonBrightness;
     }
 
     // Only the validated hit of a block interaction supplies a writable target.
@@ -40,6 +49,26 @@ public final class InteractionRegion {
         int radius = in.readVarInt();
         if (radius == 0 && target != null) return null;
         if (radius != RADIUS) throw new IllegalArgumentException("Invalid placement radius " + radius);
+        int difficulty = in.readVarInt();
+        long clock = in.readLong();
+        float moon = in.readFloat();
+        int chunkCount = in.readVarInt();
+        if (difficulty < 0 || difficulty > Difficulty.HARD.getId() || !Float.isFinite(moon) || moon < 0 || moon > 1
+                || chunkCount < 0 || chunkCount > 4) {
+            throw new IllegalArgumentException("Invalid region difficulty");
+        }
+        var region = new InteractionRegion(target != null, Difficulty.byId(difficulty), clock, moon);
+        var min = ChunkPos.containing(center.offset(-radius, 0, -radius));
+        var max = ChunkPos.containing(center.offset(radius, 0, radius));
+        for (int i = 0; i < chunkCount; i++) {
+            int x = in.readInt();
+            int z = in.readInt();
+            long inhabited = in.readLong();
+            if (x < min.x() || x > max.x() || z < min.z() || z > max.z()
+                    || inhabited < 0 || region.inhabitedTimes.putIfAbsent(ChunkPos.pack(x, z), inhabited) != null) {
+                throw new IllegalArgumentException("Invalid region chunk");
+            }
+        }
         int size = in.readVarInt();
         if (size < 0 || size > SIDE * SIDE * SIDE) throw new IllegalArgumentException("Invalid region palette size");
         var palette = new Snapshot[size + 1];
@@ -49,7 +78,6 @@ public final class InteractionRegion {
             if (state.hasBlockEntity()) throw new IllegalArgumentException("Block entity in placement palette");
             palette[i] = new Snapshot(state, null, 0);
         }
-        var region = new InteractionRegion(target != null);
         for (int y = -radius; y <= radius; y++) {
             for (int z = -radius; z <= radius; z++) {
                 for (int x = -radius; x <= radius; x++) {
@@ -57,14 +85,37 @@ public final class InteractionRegion {
                     if (index == 0) continue;
                     if (index < 0 || index > size) throw new IllegalArgumentException("Invalid placement palette index");
                     var pos = center.offset(x, y, z);
+                    if (!region.inhabitedTimes.containsKey(ChunkPos.pack(pos))) {
+                        throw new IllegalArgumentException("Missing difficulty data for region blocks");
+                    }
                     region.blocks.put(pos, palette[index]);
-                    region.chunks.add(ChunkPos.pack(pos));
                 }
             }
         }
         var hit = region.blocks.get(center);
         if (target != null && (hit == null || hit.state() != target)) throw new IllegalArgumentException("Inconsistent placement target");
         return region;
+    }
+
+    public DifficultyInstance difficultyAt(BlockPos pos) {
+        var inhabited = inhabitedTimes.get(ChunkPos.pack(pos));
+        // ServerLevel uses zero inhabited time and moon brightness for absent chunks.
+        return new DifficultyInstance(difficulty, overworldClock, inhabited == null ? 0 : inhabited,
+                inhabited == null ? 0 : moonBrightness);
+    }
+
+    public void stageSpawn(Entity entity) {
+        if (!writable || spawn != null || entity.isPassenger() || entity.isVehicle()
+                || !blocks.containsKey(entity.blockPosition())) {
+            throw BlockInteraction.unsupported("Unsupported native spawn at " + entity.blockPosition());
+        }
+        spawn = entity;
+    }
+
+    void checkSpawnResult(InteractionResult result) {
+        if (spawn != null && result instanceof InteractionResult.Fail) {
+            throw BlockInteraction.unsupported("Native interaction failed after spawning an entity");
+        }
     }
 
     void reject(UnsupportedOperationException cause) {
@@ -80,12 +131,23 @@ public final class InteractionRegion {
             throw new IllegalStateException("Nested block snapshot capture");
         }
         try {
-            var view = new View(blocks, chunks, Map.of(), level.getGameTime(), false, false, this);
-            boolean stop = ScopedValue.where(BlockInteraction.ACTIVE, Map.of(level, view)).call(action::getAsBoolean);
+            var view = new View(blocks, inhabitedTimes.keySet(), Map.of(), level.getGameTime(), false, false, this);
+            boolean stop = ScopedValue.where(BlockInteraction.ACTIVE, Map.of(level, view)).call(() -> {
+                boolean consumed = action.getAsBoolean();
+                if (spawn != null && failure == null) {
+                    // Save final mod state while terrain access is still bounded by the snapshot.
+                    RuntimeInventory.saveSpawn(spawn);
+                    if (!originals.isEmpty()) throw BlockInteraction.unsupported("Cannot combine spawn and placement");
+                }
+                return consumed;
+            });
             // A handler may catch a failed terrain access after consuming items. Abort
             // the entire reply so Calcite cannot apply a partial inventory or world delta.
             if (failure != null) throw failure;
-            return stop || !originals.isEmpty();
+            return stop || spawn != null || !originals.isEmpty();
+        } catch (RuntimeException cause) {
+            if (spawn != null && failure == null) reject(new UnsupportedOperationException("Native spawn failed", cause));
+            throw cause;
         } finally {
             level.captureBlockSnapshots = false;
             level.restoringBlockSnapshots = false;

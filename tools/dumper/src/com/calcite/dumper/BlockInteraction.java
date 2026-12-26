@@ -153,26 +153,40 @@ public record BlockInteraction(InteractionHand hand, BlockHitResult hit, BlockSt
         return stop;
     }
 
+    // Buttons and doors must run their native interaction before item use.
+    // A subclass with neither hook (e.g. grass) inherits the same pass as stone.
+    private boolean hasBlockUse() {
+        for (Class<?> type = state.getBlock().getClass(); type != Block.class; type = type.getSuperclass()) {
+            for (var method : type.getDeclaredMethods()) {
+                if (method.getName().equals("useWithoutItem") || method.getName().equals("useItemOn")) return true;
+            }
+        }
+        return false;
+    }
+
     private boolean dispatch(ServerPlayer player) {
         var event = CommonHooks.onRightClickBlock(player, hand, hit.getBlockPos(), hit);
         // Calcite's continuation runs block and item together. A partial veto must
         // not let the prohibited half through.
-        if (event.isCanceled() || event.getUseBlock().isFalse() || event.getUseItem().isFalse()) return true;
+        if (event.isCanceled() || event.getUseBlock().isFalse() || event.getUseItem().isFalse()) {
+            if (region != null) region.checkSpawnResult(event.getCancellationResult());
+            return true;
+        }
         if (player.isSpectator()) return false;
         var stack = player.getItemInHand(hand);
         var context = new UseOnContext(player, hand, hit);
-        if (stack.onItemUseFirst(context) != InteractionResult.PASS) return true;
-        // A block subclass can consume the click before Item.useOn. Leave that
-        // ordering to Calcite for doors, buttons and other interactive targets.
-        if (region == null || state.getBlock().getClass() != Block.class
-                || (player.gameMode() != GameType.SURVIVAL && player.gameMode() != GameType.CREATIVE)
+        var first = stack.onItemUseFirst(context);
+        if (region != null) region.checkSpawnResult(first);
+        if (first != InteractionResult.PASS) return true;
+        if (region == null || (player.gameMode() != GameType.SURVIVAL && player.gameMode() != GameType.CREATIVE)
                 || stack.isEmpty() || stack != player.getItemInHand(hand) || stack.getItem() instanceof BlockItem
                 || BuiltInRegistries.ITEM.getKey(stack.getItem()).getNamespace().equals("minecraft")
-                || !BuiltInRegistries.BLOCK.getKey(state.getBlock()).getNamespace().equals("minecraft")
+                || !BuiltInRegistries.BLOCK.getKey(state.getBlock()).getNamespace().equals("minecraft") || hasBlockUse()
                 || (!event.getUseItem().isTrue() && player.getCooldowns().isOnCooldown(stack))) return false;
 
         int count = stack.getCount();
         var result = stack.useOn(context);
+        region.checkSpawnResult(result);
         if (player.hasInfiniteMaterials()) {
             stack.setCount(count);
         } else if (result instanceof InteractionResult.Success success && success.heldItemTransformedTo() != null) {

@@ -684,7 +684,7 @@
          let socket = variable("CALXFORGE_SOCKET") else return none
          let p = con.profile.copy() else return none
          var w = Writer.new()
-@@ -38302,13 +38361,70 @@
+@@ -38302,13 +38361,75 @@
              w.bool(item != none)
              if let stack = item { w.nbt(stack) }
          }
@@ -720,10 +720,15 @@
 +            self.send(mut con, ClientboundSystemChat { content: warning, overlay: true }, State.Play)
 +            return none
 +        }
-+        if not result.placements.is_empty() {
++        if result.spawn != none or not result.placements.is_empty() {
 +            let snapshot = block else return none
 +            if event != "use_block" or snapshot.region.is_empty() or result.saved != none or result.menu != 0 { return none }
-+            if not self.apply_mod_placements(con, snapshot.hit.pos, result.placements) {
++            if let entity = result.spawn {
++                if not result.placements.is_empty() or not self.spawn_mod_entity(mut con, snapshot.hit.pos, entity) {
++                    self.system_message(mut con, Component.literal("Entity spawn rejected").colored("red"))
++                    return none
++                }
++            } else if not self.apply_mod_placements(con, snapshot.hit.pos, result.placements) {
 +                self.system_message(mut con, Component.literal("Block placement rejected").colored("red"))
 +                return none
 +            }
@@ -756,7 +761,7 @@
          // Apply only fully decoded and saveable inventory changes.
          if con.player.status.xp_level != result.xp_level or con.player.status.xp_progress != result.xp_progress or con.player.status.xp_total != result.xp_total {
              con.player.status.xp_level = result.xp_level
-@@ -38322,7 +38438,14 @@
+@@ -38322,7 +38443,14 @@
              con.player.inventory.set_slot(id, con.player.selected, stack.copy())
          }
          if event != "leave" {
@@ -772,7 +777,7 @@
              for drop in result.drops { self.drop_unfit(mut con, drop) }
              for (group, ticks) in result.cooldowns { self.add_cooldown(mut con, group, ticks) }
              for (overlay, message) in result.messages {
-@@ -52067,6 +52190,10 @@
+@@ -52067,6 +52195,10 @@
      // menu's. A click vanilla throws on is logged and disconnects the player, `packet_failed`
      // (CAL-3028).
      fn container_click(mut self, con: mut Connection, c: ServerboundContainerClick) -> bool {
@@ -783,7 +788,7 @@
          var click = match self.click_of(c) {
              ClickRead.Unready => return true,
              ClickRead.Fault(f) => {
-@@ -52202,6 +52329,10 @@
+@@ -52202,6 +52334,10 @@
      // `doCloseContainer`, as `handleContainerClose` runs it whatever container the client names:
      // the container's menu they have open closed (CAL-144), else the inventory menu's `removed`.
      fn close_menu(mut self, con: mut Connection) {
@@ -794,7 +799,7 @@
          if con.player.container != none or con.player.live_menu != none {
              self.close_container(mut con)
          } else {
-@@ -52272,6 +52403,7 @@
+@@ -52272,6 +52408,7 @@
      // `closeContainer`, and the next container ID, from 1 to 100. False, and nothing done, until
      // the item registries are read.
      fn menu_opening(mut self, con: mut Connection) -> bool {
@@ -802,7 +807,7 @@
          if not self.items_ready() {
              return false
          }
-@@ -53511,7 +53643,7 @@
+@@ -53511,7 +53648,7 @@
          } else if p.update == 1 {
              if mode == "SAVE" {
                  let low = (x + i32(p.offset_x).max(-48).min(48), y + i32(p.offset_y).max(-48).min(48), z + i32(p.offset_z).max(-48).min(48))
@@ -811,7 +816,7 @@
              }
              let written = mode == "SAVE" and self.write_structure(d, f, x, y, z, name)
              let key = if written { "structure_block.save_success" } else { "structure_block.save_failure" }
-@@ -54983,6 +55115,10 @@
+@@ -54983,6 +55120,10 @@
      // `closeContainer`: the client told its menu's closed, `ClientboundContainerClosePacket`,
      // then `doCloseContainer` (CAL-144).
      fn close_and_tell(mut self, con: mut Connection) {
@@ -822,7 +827,7 @@
          let id = match con.player.container {
              some(open) => open.id,
              none => if let live = con.player.live_menu { live.window } else { 0 },
-@@ -57624,7 +57760,11 @@
+@@ -57624,7 +57765,11 @@
                  if con.player.container != none {
                      invalidate = true
                  }
@@ -835,7 +840,7 @@
                  if not self.container_valid(con) {
                      invalidate = true
                      self.close_and_tell(mut con)
-@@ -94736,7 +94876,7 @@
+@@ -94736,7 +94881,7 @@
              let e = r.value.named(REGISTRY_ENTITY_TYPE, name) else return none
              let PluginDef.Entity(def) = e.def else return none
              let template = if let (id, _) = def.template { some(id) } else { none }
@@ -844,7 +849,7 @@
              return some((i32.wrap(e.id), e.name.copy(), facts))
          }
          return none
-@@ -95583,6 +95723,16 @@
+@@ -95583,6 +95728,16 @@
          if not to_ask.is_empty() { self.ask_hidden_batch(d, to_ask) }
      }
 
@@ -861,7 +866,7 @@
      fn prepare_world_save(mut self, close_tickets: bool) {
          for d in self.all_levels() {
              self.flush_generated_entities(d, true)
-@@ -107345,6 +107495,153 @@
+@@ -107345,6 +107500,206 @@
          return outcome.cancelled
      }
 
@@ -934,27 +939,80 @@
 +        }
 +        var w = Writer.new()
 +        w.varint(radius)
++        w.varint(self.difficulty_in(d).id())
++        w.i64(self.overworld_clock())
++        w.f32(self.moon_at_block(d, center.x, center.y, center.z))
++        var chunks = List<ChunkPos>()
++        for z in (center.z - radius) >> 4..((center.z + radius) >> 4) + 1 {
++            for x in (center.x - radius) >> 4..((center.x + radius) >> 4) + 1 {
++                let pos = ChunkPos { x, z }
++                if self.levels[d].full(pos) { chunks.push(pos) }
++            }
++        }
++        w.count(chunks.len())
++        for pos in chunks {
++            w.i32(pos.x)
++            w.i32(pos.z)
++            w.i64(self.levels[d].inhabited_time(pos))
++        }
 +        w.count(palette.len())
 +        for state in palette { w.nbt(f.codec.encode_full(state)) }
 +        w.raw(cells.into_bytes())
 +        return w.into_bytes()
 +    }
 +
++    fn mod_change_allowed(mut self, con: Connection, center: BlockPos, pos: BlockPos) -> bool {
++        let d = con.player.dim
++        let (x, y, z) = (pos.x, pos.y, pos.z)
++        let radius = MOD_PLACEMENT_RADIUS
++        let min_y = self.world.dims[d].min_y
++        if y < min_y or y >= min_y + self.world.dims[d].height { return false }
++        if x < center.x - radius or x > center.x + radius or y < center.y - radius or y > center.y + radius or z < center.z - radius or z > center.z + radius { return false }
++        if not con.player.abilities.may_build or not self.player_may_interact(con, d, x, z) or self.kept_from(con, ACT_BUILD, x, y, z) { return false }
++        return self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) and self.hidden_from(con, d, x, y, z) == none
++    }
++
++    // Load the mod's initialized entity through the same path as a saved chunk.
++    // Check the whole reply before taking the item from the player's inventory.
++    fn spawn_mod_entity(mut self, con: mut Connection, center: BlockPos, data: JavaHashMap<String, Tag>) -> bool {
++        let d = con.player.dim
++        let Tag.Str(name) = data.find("id") else return false
++        if self.custom_type(name.copy()) == none or data.contains("Passengers") { return false }
++        let uuid = uuid_of(data, "UUID") else return false
++        let player = con.profile.copy() else return false
++        if uuid == (player.id.most, player.id.least) or self.uuid_loaded(d, uuid) { return false }
++        let (px, py, pz) = placed_pos(data) else return false
++        if not (px.is_finite() and py.is_finite() and pz.is_finite()) { return false }
++        let (x, y, z) = (mth_floor(px), mth_floor(py), mth_floor(pz))
++        if not self.mod_change_allowed(con, center, BlockPos { x, y, z }) { return false }
++        if self.levels[d].guarded(ACT_MOB_SPAWN, x, y, z, none) or self.levels[d].guarded(ACT_MONSTER_SPAWN, x, y, z, none) { return false }
++        var lines = List<Entry>()
++        let ReadEntity.Custom(entity) = self.entity_read(d, data, mut lines, none) else return false
++        if not lines.is_empty() or not entity.facts.saved or entity.body.uuid != uuid { return false }
++        let id = entity.body.id
++        self.add_custom(d, entity.copy())
++        // The clicking player's slot is borrowed while handling this packet.
++        // Pair it now, even when neither the player nor the spawn changes section.
++        var es = self.take_entities_keep_compact(d)
++        if let tracker = es.trackers.remove(id) {
++            var tr = tracker
++            self.update_tracked_entity(d, mut es, id, mut tr, mut con)
++            es.trackers.insert(id, tr)
++        }
++        self.put_entities(d, es)
++        return true
++    }
++
 +    fn apply_mod_placements(mut self, con: Connection, center: BlockPos, changes: List<(BlockPos, Tag)>) -> bool {
 +        let d = con.player.dim
-+        if not con.player.abilities.may_build or self.plugins_listen(EVENT_BLOCK_PLACE) { return false }
++        if self.plugins_listen(EVENT_BLOCK_PLACE) { return false }
 +        let shared = self.levels[d].shared_env() else return false
 +        let Env { facts: f, .. } = shared.value
 +        var seen = Set<i64>()
 +        var plan = List<(BlockPos, u32, u32)>()
 +        for (pos, tag) in changes {
 +            let (x, y, z) = (pos.x, pos.y, pos.z)
-+            let radius = MOD_PLACEMENT_RADIUS
-+            let min_y = self.world.dims[d].min_y
-+            if y < min_y or y >= min_y + self.world.dims[d].height { return false }
-+            if x < center.x - radius or x > center.x + radius or y < center.y - radius or y > center.y + radius or z < center.z - radius or z > center.z + radius { return false }
-+            if seen.contains(pos.pack()) or not self.player_may_interact(con, d, x, z) or self.kept_from(con, ACT_BUILD, x, y, z) { return false }
-+            if not self.levels[d].full(ChunkPos { x: x >> 4, z: z >> 4 }) or self.hidden_from(con, d, x, y, z) != none { return false }
++            if seen.contains(pos.pack()) or not self.mod_change_allowed(con, center, pos) { return false }
 +            let old = self.levels[d].state_here(x, y, z) else return false
 +            if not f.is_air(old) { return false }
 +            let ok(state) = f.codec.decode_full(tag) else return false
@@ -1009,13 +1067,13 @@
 +            block.region = self.interaction_region(con, shared.value.facts, u.pos)
 +        }
 +        let result = self.dispatch_mod_action(mut con, "use_block", "", some(block), none) else return true
-+        return result.menu != 0 or result.cancelled or result.move_to != none or con.player.dim != d or held_in(con, hand) != held
++        return result.spawn != none or result.menu != 0 or result.cancelled or result.move_to != none or con.player.dim != d or held_in(con, hand) != held
 +    }
 +
      // `handleUseItemOn` (CAL-139): the player using what one hand holds on the block they clicked.
      // The sequence number's acked as the connection next ticks, the most of those asked, one below
      // 0 throwing before anything's done, which disconnects them (CAL-3028); a hand past the last is
-@@ -107434,6 +107731,14 @@
+@@ -107434,6 +107789,14 @@
              // A demo that's over uses nothing, `PASS`, `DemoMode.useItemOn` (CAL-507).
              var consumed = false
              if not self.demo_over(mut con) {
@@ -1030,7 +1088,7 @@
                  let answer = self.live_answers_use(mut con, LIVE_CALL_USE_BLOCK, hand, face, x, y, z, (at_x, at_y, at_z))
                  if answer == 1 {
                      consumed = true
-@@ -110373,7 +110678,7 @@
+@@ -110373,7 +110736,7 @@
                  // The block entity's components by their whole IDs, as `collectComponents`
                  // gives them to `copy_name` and `copy_components`, and its saved data beside them
                  // (CAL-770).
@@ -1039,7 +1097,7 @@
                  let saved = self.levels[bd].saved_block_entity(x, y, z)
                  if let be = saved.copy() {
                      params.block_entity = some(collect_components(shared.value.items, be))
-@@ -113093,7 +113398,7 @@
+@@ -113093,7 +113456,7 @@
              return
          }
          let d = con.player.dim
@@ -1048,7 +1106,7 @@
          var tag: Tag? = none
          if let Tag.Compound(m) = self.levels[d].saved_block_entity(q.pos.x, q.pos.y, q.pos.z) ?? Tag.End {
              var bare = m.copy()
-@@ -113191,7 +113496,7 @@
+@@ -113191,7 +113554,7 @@
          // A block hidden from them is picked as their chunk's packet sent it (D2490).
          let hidden = self.hidden_from(con, d, x, y, z)
          let state = hidden ?? (self.block_at(d, f, x, y, z) ?? f.ids.air_state)
@@ -1057,7 +1115,7 @@
          var asked: List<Tag?>? = none
          if hidden == none and f.calls_back(state, BLOCK_PICK) {
              let data = p.include_data and con.player.abilities.instabuild
-@@ -117654,6 +117959,14 @@
+@@ -117654,6 +118017,14 @@
              // `calcite:expect/NAME` that a connection for NAME is opening, whose hello the next
              // tick waits for (CAL-1345).
              PlayIn.CustomPayload(c) => {
@@ -1072,7 +1130,7 @@
                  if c.channel.namespace == "calcite" and c.channel.path == "local_chat_v1" and con.local_chat_owner != none {
                      return self.local_chat(mut con, c.payload)
                  }
-@@ -117875,6 +118188,9 @@
+@@ -117875,6 +118246,9 @@
                  return self.container_click(mut con, c)
              },
              PlayIn.ContainerClose(c) => {
@@ -1082,7 +1140,7 @@
                  if let open = con.player.container {
                      if open.virtual_slots != none and c.container_id != open.id { return true }
                  }
-@@ -127192,7 +127508,7 @@
+@@ -127192,7 +127566,7 @@
      // Why a play packet doesn't read, as its codec checks it before vanilla hands it to the
      // server thread: an action past its kind's last, a click's or a creative slot's items
      // (CAL-150), a bundle selection under -1, and a beacon effect that isn't in the registry.
@@ -1091,7 +1149,7 @@
          match p {
              PlayIn.PlayerAction(a) => {
                  if a.action < 0 or a.action >= ACTIONS {
-@@ -127210,6 +127526,10 @@
+@@ -127210,6 +127584,10 @@
                  }
              },
              PlayIn.ContainerClick(c) => {
@@ -1102,7 +1160,7 @@
                  if let ClickRead.Fault(f) = self.click_of(c) {
                      return some(f)
                  }
-@@ -130862,7 +131182,7 @@
+@@ -130862,7 +131240,7 @@
              },
              DataTarget.Block(at) => {
                  let (x, y, z, d) = try self.loaded_pos(source, at)
@@ -1111,7 +1169,7 @@
                      fail Failure.alone(Component.translatable("commands.data.block.invalid", []))
                  }
                  return Accessor.Block(d, x, y, z)
-@@ -130895,7 +131215,7 @@
+@@ -130895,7 +131273,7 @@
                  return Tag.Compound(JavaHashMap<String, Tag>())
              },
              Accessor.Block(d, x, y, z) => {
@@ -1120,7 +1178,7 @@
                  let saved = self.levels[d].saved_block_entity(x, y, z) ?? Tag.Compound(JavaHashMap<String, Tag>())
                  return block_data_order(saved)
              },
-@@ -135036,7 +135356,7 @@
+@@ -135036,7 +135414,7 @@
              }
          }
          let wanted = test.nbt else return true
@@ -1129,7 +1187,7 @@
          let saved = self.levels[d].saved_block_entity(x, y, z) else return false
          return compare_nbt(wanted, some(saved), true)
      }
-@@ -135063,8 +135383,8 @@
+@@ -135063,8 +135441,8 @@
          let shared = self.levels[d].shared_env() else fail Failure.alone(Component.literal(cmd_cant_test_blocks(self.active_cmd_locale)))
          let Env { facts: f, .. } = shared.value
          let (ox, oy, oz) = (tx - min_x, ty - min_y, tz - min_z)
@@ -1140,7 +1198,7 @@
          var count = 0
          for z in min_z..max_z + 1 {
              for y in min_y..max_y + 1 {
-@@ -136546,7 +136866,7 @@
+@@ -136546,7 +136924,7 @@
              some(b) => f.default_state(b),
              none => air,
          }
@@ -1149,7 +1207,7 @@
          // Each block kept: where it goes, its state, its block entity's data, and what was there.
          var solid = List<(i32, i32, i32, u32, Tag?, u32)>()
          var with_entities = List<(i32, i32, i32, u32, Tag?, u32)>()
-@@ -138016,7 +138336,7 @@
+@@ -138016,7 +138394,7 @@
                      fail Failure.alone(Component.translatable("commands.drop.no_loot_table.block", [Component.translatable("block.{full[..colon]}.{full[colon + 1..]}", [])]))
                  }
                  named = some(table.copy())
@@ -1158,7 +1216,7 @@
                  let be = self.levels[ld].saved_block_entity(x, y, z)
                  // The source's entity its `THIS_ENTITY`, lent the level as loot reads it, with
                  // what the block's table asks of it (CAL-678).
-@@ -166529,6 +166849,7 @@
+@@ -166529,6 +166907,7 @@
      }
 
      fn take_out_with(mut self, con: mut Connection, goodbye: bool, journal_fresh: bool) -> bool {
@@ -1166,7 +1224,7 @@
          if con.mod_level != none {
              con.mod_level = none
              _ = self.dispatch_mod(mut con, "leave", "")
-@@ -176007,6 +176328,7 @@
+@@ -176007,6 +176386,7 @@
          if self.halted {
              return
          }
@@ -1174,7 +1232,7 @@
          self.end_diags()
          self.link.restart_asked(reason, false)
          self.restart.restarting = true
-@@ -183043,17 +183365,25 @@
+@@ -183043,17 +183423,25 @@
 
      // Has plugins' live instances bring their block entities from `low` to `high` of the level
      // `d` up to date before a command reads them.

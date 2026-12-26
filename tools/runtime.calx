@@ -60,6 +60,7 @@ pub struct ModResult {
     pub slots: List<(u32, Tag?)> = []
     pub drops: List<Tag> = []
     pub orbs: List<(f64, f64, f64, i32)> = []
+    pub spawn: JavaHashMap<String, Tag>? = none
     pub cooldowns: List<(String, i32)> = []
     pub xp_level: i32 = 0
     pub xp_progress: f32 = 0.0f32
@@ -138,6 +139,12 @@ fn decode(data: own List<u8>, items: ItemCodecs) -> ModResult ! DecodeError {
                 fail DecodeError { message: "Invalid experience orb" }
             }
             result.orbs.push((x, y, z, value))
+        }
+        let entity = try r.nbt(Accounter.new(2097152, MAX_DEPTH - 2))
+        result.spawn = match entity {
+            Tag.End => none,
+            Tag.Compound(fields) => some(fields.copy()),
+            _ => fail DecodeError { message: "Invalid entity spawn" },
         }
     }
     result.xp_level = try r.i32()
